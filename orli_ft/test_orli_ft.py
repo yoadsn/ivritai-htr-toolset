@@ -1,0 +1,545 @@
+"""Unit and parity tests for standalone Kraken-free ORLI finetuning package."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from PIL import Image
+import torch
+
+from ink_sep.synth import REAL_PAGE, SynthConfig, generate_full_page
+from orli_ft.data import (
+    build_orli_val_samples,
+    collate_orli_batch,
+    encode_baselines_to_targets,
+)
+from orli_ft.model import (
+    DEFAULT_PRETRAINED_PATH,
+    OrliModel,
+    compute_orli_loss,
+    pick_device,
+)
+
+
+class TestOrliSynthBaselines(unittest.TestCase):
+    def setUp(self) -> None:
+        from document_synth.synth import DATA_DIR, HEBREW_ZIP
+        from ink_sep.math_render import MATH_FONT_DIR
+        from ink_sep.synth import EXOTIC_FONT_DIR
+        from ink_sep.test_synth import _require_asset_manifest
+
+        name = self._testMethodName
+        if name == "test_pure_negative_has_zero_baselines":
+            return
+        if name in {
+            "test_seed_52212_bottom_lines_not_split_by_tilted_page_edge",
+            "test_seed_1813_asymmetric_spread_has_no_sliced_orphan_stub",
+            "test_val_suite_covers_hebrew_and_other_scripts",
+        }:
+            _require_asset_manifest(self, EXOTIC_FONT_DIR)
+            if name != "test_val_suite_covers_hebrew_and_other_scripts":
+                return
+        if name == "test_val_suite_covers_hebrew_and_other_scripts":
+            _require_asset_manifest(self, MATH_FONT_DIR)
+            if not list(DATA_DIR.glob("1241-P*.wptt")):
+                self.skipTest("Local CASIA WPTT samples are not installed")
+        if not HEBREW_ZIP.is_file():
+            self.skipTest("Hebrew font archive is not installed")
+
+    def test_hebrew_spread_rtl_reading_order(self) -> None:
+        cfg = SynthConfig(
+            seed=103,
+            domain="hebrew_hand",
+            composition="two_page_spread",
+            curl="off",
+            page_3d="off",
+            ruling="ruled",
+            return_baselines=True,
+        )
+        res = generate_full_page(cfg)
+        self.assertEqual(res["reading_direction"], "rtl")
+        bls = res["baselines_px"]
+        self.assertGreaterEqual(len(bls), 10)
+        mid_x = res["raster"].width * 0.5
+        # On an RTL two-page spread, right-page lines must appear before left-page lines
+        sides = [("R" if (sum(p[0] for p in bl) / len(bl)) >= mid_x else "L") for bl in bls]
+        if "R" in sides and "L" in sides:
+            last_r = max(i for i, s in enumerate(sides) if s == "R")
+            first_l = min(i for i, s in enumerate(sides) if s == "L")
+            self.assertLess(last_r, first_l, f"Expected all right-page lines before left-page lines, got {sides}")
+        # Each baseline must have 16 points oriented L->R canonically
+        for bl in bls:
+            self.assertEqual(len(bl), 16)
+            self.assertLessEqual(bl[0][0], bl[-1][0] + 1e-3)
+
+    def test_seed_103_bottom_right_line_not_split_by_keep_mask_graze(self) -> None:
+        cfg = SynthConfig(
+            seed=103,
+            size=512,
+            domain="hebrew_hand",
+            composition="two_page_spread",
+            curl="mild",
+            page_3d="off",
+            return_baselines=True,
+        )
+        res = generate_full_page(cfg)
+        bls = res["baselines_px"]
+        self.assertEqual(len(bls), 12)
+        # Every line on both pages must span the full half-page width (no tiny split stubs)
+        for bl in bls:
+            self.assertGreater(bl[-1][0] - bl[0][0], 320.0)
+
+    def test_seed_52212_bottom_lines_not_split_by_tilted_page_edge(self) -> None:
+        cfg = SynthConfig(
+            seed=52212,
+            size=512,
+            domain="exotic_scripts",
+            composition="two_page_spread",
+            curl="mild",
+            page_3d="off",
+            return_baselines=True,
+        )
+        res = generate_full_page(cfg)
+        bls = res["baselines_px"]
+        self.assertEqual(len(bls), 14)
+        for bl in bls:
+            self.assertGreater(bl[-1][0] - bl[0][0], 350.0)
+
+    def test_seed_1813_asymmetric_spread_has_no_sliced_orphan_stub(self) -> None:
+        cfg = SynthConfig(
+            seed=1813,
+            size=512,
+            domain="exotic_scripts",
+            composition="two_page_spread",
+            curl="mild",
+            page_3d="off",
+            return_baselines=True,
+        )
+        res = generate_full_page(cfg)
+        bls = res["baselines_px"]
+        self.assertEqual(len(bls), 38)
+        for bl in bls:
+            self.assertGreater(bl[-1][0] - bl[0][0], 320.0)
+
+    def test_seed_91425_continuous_lines_across_center_fold_stay_unsplit(self) -> None:
+        cfg = SynthConfig(
+            seed=91425,
+            size=512,
+            domain="hebrew_hand",
+            composition="two_page_spread",
+            curl="mild",
+            page_3d="off",
+            return_baselines=True,
+        )
+        res = generate_full_page(cfg)
+        bls = res["baselines_px"]
+        self.assertEqual(len(bls), 21)
+        mid_x = res["raster"].width * 0.5
+        # Every line visibly spans the center fold continuously
+        spanning = [bl for bl in bls if bl[0][0] < mid_x - 40 and bl[-1][0] > mid_x + 40]
+        self.assertEqual(len(spanning), 21)
+
+    def test_heb_printed_scan_bottom_line_not_fragmented(self) -> None:
+        from orli_ft.data import VAL_ORLI_SPECS
+
+        spec = next(s for s in VAL_ORLI_SPECS if s["id"] == "heb_printed_scan")
+        res = generate_full_page(SynthConfig(**spec["cfg"]))
+        self.assertEqual(len(res["baselines_px"]), 21)
+        for bl in res["baselines_px"]:
+            self.assertGreater(bl[-1][0] - bl[0][0], 500.0)
+
+    def test_pure_negative_has_zero_baselines(self) -> None:
+        cfg = SynthConfig(
+            seed=106,
+            domain="pure_negative",
+            composition="page_on_surround",
+            page_3d="flat_tilted",
+            return_baselines=True,
+        )
+        res = generate_full_page(cfg)
+        self.assertEqual(res["baselines_px"], [])
+        self.assertEqual(res["baselines_norm"], [])
+        targets = encode_baselines_to_targets(res["baselines_norm"])
+        # Only [BOS, EOS]
+        self.assertEqual(targets["tokens"].shape, (2, 4))
+        self.assertEqual(int(targets["tokens"][0].argmax()), 1)
+        self.assertEqual(int(targets["tokens"][1].argmax()), 2)
+
+    def test_val_suite_covers_hebrew_and_other_scripts(self) -> None:
+        vals = build_orli_val_samples(image_size=(640, 480))
+        groups = [s["group"] for s in vals]
+        self.assertEqual(groups.count("hebrew"), 6)
+        self.assertEqual(groups.count("other"), 5)
+        self.assertEqual(groups.count("pure_neg"), 1)
+        # Ensure Latin, Cyrillic, CASIA, Exotic, Math are represented in "other"
+        other_srcs = " ".join(s["source"] for s in vals if s["group"] == "other")
+        self.assertIn("latin:", other_srcs)
+        self.assertIn("cyrillic:", other_srcs)
+        self.assertIn("casia", other_srcs)
+        self.assertIn("exotic:", other_srcs)
+        self.assertIn("math_", other_srcs)
+
+    def test_marginalia_generation_and_val_suite(self) -> None:
+        from orli_ft.data import build_orli_marginalia_val_samples
+
+        # Verify marginalia='on' produces valid Hebrew RTL baselines including short/auxiliary lines
+        cfg = SynthConfig(
+            seed=7102,
+            size=512,
+            domain="hebrew_hand",
+            composition="two_page_spread",
+            ruling="ruled",
+            stroke_scale="fine",
+            curl="mild",
+            page_3d="off",
+            marginalia="on",
+            return_baselines=True,
+        )
+        res = generate_full_page(cfg)
+        self.assertEqual(res["resolved"]["marginalia"], "on")
+        self.assertGreaterEqual(res["resolved"]["marginalia_count"], 1)
+        self.assertEqual(res["reading_direction"], "rtl")
+        bls = res["baselines_px"]
+        self.assertGreaterEqual(len(bls), 10)
+        # All baselines canonically L->R oriented, 16 points, non-degenerate
+        for bl in bls:
+            self.assertEqual(len(bl), 16)
+            self.assertLessEqual(bl[0][0], bl[-1][0] + 1e-3)
+            self.assertGreater(bl[-1][0] - bl[0][0], 11.0)
+        # Verify the 3-page marginalia validation suite builds cleanly
+        mvals = build_orli_marginalia_val_samples(image_size=(640, 480))
+        self.assertEqual(len(mvals), 3)
+        for s in mvals:
+            self.assertEqual(s["group"], "marginalia")
+            self.assertGreater(len(s["baselines_px"]), 4)
+
+    def test_heavy_bleed_generation_and_val_suite(self) -> None:
+        from orli_ft.data import build_orli_bleed_val_samples
+
+        bvals = build_orli_bleed_val_samples(image_size=(640, 480))
+        self.assertEqual(len(bvals), 3)
+        by_id = {s["id"]: s for s in bvals}
+        self.assertIn("bleed_short_rtl_list", by_id)
+        self.assertIn("bleed_sparse_note", by_id)
+        self.assertIn("bleed_pure_neg", by_id)
+        # Short RTL list + same-row verso bleed must keep short foreground baselines (not extended full-width)
+        short_bls = by_id["bleed_short_rtl_list"]["baselines_px"]
+        self.assertGreaterEqual(len(short_bls), 6)
+        short_widths = [bl[-1][0] - bl[0][0] for bl in short_bls]
+        self.assertLess(float(sum(short_widths) / len(short_widths)), 350.0)
+        # Pure-negative verso bleed page must have strictly 0 GT baselines
+        self.assertEqual(len(by_id["bleed_pure_neg"]["baselines_px"]), 0)
+        self.assertEqual(by_id["bleed_pure_neg"]["tokens"].shape, (2, 4))
+
+
+class TestOrliModelAndTrainingStep(unittest.TestCase):
+    @unittest.skipUnless(DEFAULT_PRETRAINED_PATH.is_file(), "Published orli_base.safetensors not present")
+    def test_pretrained_parity_and_mps_backward(self) -> None:
+        dev = pick_device("auto")
+        model = OrliModel.from_pretrained(DEFAULT_PRETRAINED_PATH, image_size=(1920, 1440), device=dev)
+        # 1. Parity on real 0_p1.jpg
+        if REAL_PAGE.is_file():
+            im = Image.open(REAL_PAGE).convert("RGB")
+            res = model.generate(im, max_lines=64, eval_dtype=torch.bfloat16)[0]
+            self.assertTrue(res["eos_reached"])
+            self.assertGreaterEqual(res["num_lines"], 24)
+            self.assertLessEqual(res["num_lines"], 34)
+
+        # 2. Forward + backward step including pure-negative and positive synthetic samples
+        model.set_gradient_checkpointing(True)
+        model.freeze_encoder(True)
+        model.train(True)
+        cfg = SynthConfig(seed=404, domain="hebrew_hand", composition="full_dense", curl="off", page_3d="off", return_baselines=True)
+        page = generate_full_page(cfg)
+        targets = encode_baselines_to_targets(page["baselines_norm"])
+        from orli_ft.model import preprocess_image
+
+        batch = collate_orli_batch(
+            [
+                {
+                    "image": preprocess_image(page["raster"], (1920, 1440)),
+                    "tokens": targets["tokens"],
+                    "curves": targets["curves"],
+                    "polylines": targets["polylines"],
+                }
+            ]
+        )
+        batch = {k: v.to(dev) for k, v in batch.items()}
+        with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16):
+            losses = compute_orli_loss(model, batch)
+        self.assertTrue(torch.isfinite(losses["loss"]).item())
+        losses["loss"].backward()
+        grad_count = sum(1 for p in model.parameters() if p.grad is not None)
+        self.assertGreater(grad_count, 50)
+        for p in model.parameters():
+            if p.grad is not None:
+                self.assertTrue(torch.isfinite(p.grad).all().item())
+
+        # 3. Clean save & reload roundtrip without Kraken metadata
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = model.save_pretrained(tmp, filename="test.safetensors")
+            self.assertTrue(saved.is_file())
+            self.assertTrue((Path(tmp) / "config.json").is_file())
+            reloaded = OrliModel.from_pretrained(saved, device="cpu")
+            self.assertEqual(reloaded.config.image_size, (1920, 1440))
+
+    def test_ink_mask_head_upgrade_backward_and_viterbi(self) -> None:
+        from orli_ft.data import preprocess_alpha_mask
+        from orli_ft.model import compute_ink_mask_loss, preprocess_image
+        from orli_ft.seam_polygon import extract_viterbi_polygons
+
+        if not DEFAULT_PRETRAINED_PATH.is_file():
+            self.skipTest(f"Pretrained weights missing at {DEFAULT_PRETRAINED_PATH}")
+
+        dev = pick_device("auto")
+        # 1. Load baseline-only checkpoint upgraded with enable_ink_mask=True (no weight mismatch!)
+        model = OrliModel.from_pretrained(
+            DEFAULT_PRETRAINED_PATH,
+            image_size=(640, 480),
+            enable_ink_mask=True,
+            device=dev,
+        )
+        self.assertTrue(model.enable_ink_mask)
+        self.assertIn("ink_mask_head", model.nn)
+
+        # 2. Freeze 100% of baseline weights and run a Phase-1 mask-only forward/backward step
+        model.freeze_baseline_for_mask_training(True)
+        model.train(True)
+        page = generate_full_page(
+            SynthConfig(
+                seed=7305,
+                size=512,
+                domain="hebrew_hand",
+                composition="full_dense",
+                ruling="ruled",
+                bleed="heavy",
+                curl="off",
+                page_3d="off",
+                return_baselines=True,
+            )
+        )
+        img_t = preprocess_image(page["raster"], (640, 480)).unsqueeze(0).to(dev)
+        alpha_gt = preprocess_alpha_mask(page["alpha_gt"], (320, 240)).unsqueeze(0).to(dev)
+
+        use_bf16 = dev.type in ("mps", "cuda")
+        with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_bf16):
+            logits = model.forward_mask_only(img_t)
+            self.assertEqual(tuple(logits.shape), (1, 1, 320, 240))
+            ml = compute_ink_mask_loss(logits, alpha_gt)
+        self.assertTrue(torch.isfinite(ml["mask_loss"]).item())
+        ml["mask_loss"].backward()
+
+        # Verify ONLY ink_mask_head received gradients; base ORLI weights stayed 100% frozen
+        for k in ("encoder", "adapter", "decoder", "regressor"):
+            for p in model.nn[k].parameters():
+                self.assertIsNone(p.grad)
+        mask_grads = [p.grad for p in model.nn["ink_mask_head"].parameters() if p.grad is not None]
+        self.assertGreater(len(mask_grads), 10)
+        for g in mask_grads:
+            self.assertTrue(torch.isfinite(g).all().item())
+
+        # 3. Single-pass generate(return_ink_mask=True) -> CC-aware Viterbi polygons
+        gen = model.generate(page["raster"], max_lines=16, eval_dtype=torch.bfloat16 if use_bf16 else torch.float32, return_ink_mask=True)[0]
+        self.assertIn("ink_alpha", gen)
+        self.assertEqual(gen["ink_alpha"].shape, (320, 240))
+        bls = page["baselines_px"]
+        v_polys = extract_viterbi_polygons(bls, page["alpha_gt"], page["raster"].size)
+        self.assertEqual(len(v_polys), len(bls))
+        for vp in v_polys:
+            self.assertEqual(len(vp["polygon_px"]), 80)
+
+        # 3b. Regression: narrow tall Hebrew ascender (1.55*step) must not be clipped by smoothing or sparse rays
+        import numpy as np
+
+        W_t, H_t = 600, 400
+        alpha_t = np.zeros((H_t, W_t), dtype=np.float32)
+        # Line 0 at y=110 with words on left & right, word space in middle [240..360]
+        alpha_t[80:110, 60:220] = 1.0
+        alpha_t[80:110, 380:540] = 1.0
+        # Line 1 at y=210 (step=100) with normal body + a narrow 6px tall ascender rising 105px (to y=105, above Line 0's y=110!)
+        alpha_t[180:210, 60:540] = 1.0
+        alpha_t[105:185, 297:303] = 1.0  # tall stem reaching into Line 0's word space
+        # Line 2 at y=360 (double-spaced below line 1, step=100) with a 145px tall stem (to y=215)
+        alpha_t[330:360, 60:540] = 1.0
+        alpha_t[215:335, 300:306] = 1.0
+        res_t = extract_viterbi_polygons(
+            [[[50, 110], [550, 110]], [[50, 210], [550, 210]], [[50, 360], [550, 360]]],
+            alpha_t,
+            (W_t, H_t),
+            line_steps_px=[100.0, 100.0, 100.0],
+        )
+        bot0 = np.array(res_t[0]["polygon_px"][40:][::-1])
+        top1 = np.array(res_t[1]["polygon_px"][:40])
+        top2 = np.array(res_t[2]["polygon_px"][:40])
+        self.assertLessEqual(float(np.interp(300.0, top1[:, 0], top1[:, 1])), 106.0)
+        self.assertLessEqual(float(np.interp(303.0, top2[:, 0], top2[:, 1])), 216.0)
+        # Strict non-overlap: upper line's bottom edge must stay <= lower line's top edge even where seam arches above y0!
+        xs_chk = np.linspace(60.0, 540.0, 49)
+        self.assertLessEqual(
+            float((np.interp(xs_chk, bot0[:, 0], bot0[:, 1]) - np.interp(xs_chk, top1[:, 0], top1[:, 1])).max()),
+            1.5,
+        )
+
+        # 4. Clean save & reload roundtrip preserving enable_ink_mask=True
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = model.save_pretrained(tmp, filename="mask_test.safetensors")
+            reloaded = OrliModel.from_pretrained(saved, device="cpu")
+            self.assertTrue(reloaded.enable_ink_mask)
+            self.assertIn("ink_mask_head", reloaded.nn)
+
+
+class TestOrliPipelinePackageAndServer(unittest.TestCase):
+    def test_unlabeled_cutouts_align_package_and_http_server(self):
+        import base64
+        import io
+        import json
+        import tempfile
+        import threading
+        import urllib.request
+        import numpy as np
+        from PIL import Image
+
+        from orli_ft.model import OrliConfig, OrliModel
+        from orli_ft.package import package_artifact
+        from orli_ft.pipeline import (
+            OrliPipeline,
+            SCHEMA_ALIGNED,
+            SCHEMA_CUTOUTS,
+            build_unlabeled_cutouts_from_predictions,
+            estimate_unlabeled_line_steps,
+        )
+        from orli_ft.server import create_server
+
+        # 1. Verify standalone inference modules have zero ink_sep imports
+        for mod_path in ("orli_ft/pipeline.py", "orli_ft/package.py", "orli_ft/server.py", "orli_ft/seam_polygon.py", "orli_ft/model.py"):
+            src = Path(mod_path).read_text(encoding="utf-8")
+            self.assertNotIn("from ink_sep", src, f"{mod_path} must not import ink_sep")
+            self.assertNotIn("import ink_sep", src, f"{mod_path} must not import ink_sep")
+
+        # 2. Verify unlabeled local line-step estimator discards big inter-paragraph gaps
+        items = [
+            {"x_min": 50.0, "x_max": 550.0, "y_med": 100.0},
+            {"x_min": 50.0, "x_max": 550.0, "y_med": 160.0},
+            {"x_min": 50.0, "x_max": 550.0, "y_med": 220.0},
+            # Big 240px gap to second paragraph
+            {"x_min": 50.0, "x_max": 550.0, "y_med": 460.0},
+            {"x_min": 50.0, "x_max": 550.0, "y_med": 520.0},
+        ]
+        steps = estimate_unlabeled_line_steps(items, img_h=1000, global_step_px=60.0)
+        for st in steps:
+            self.assertAlmostEqual(st, 60.0, delta=2.0)
+
+        # 3. Verify all 3 crop styles (dimmed, clean_white, raw_bbox) in build_unlabeled_cutouts_from_predictions
+        im_syn = Image.new("RGB", (600, 400), (248, 246, 240))
+        alpha_syn = np.zeros((200, 300), dtype=np.float32)
+        alpha_syn[40:55, 30:270] = 1.0
+        alpha_syn[90:105, 30:270] = 1.0
+        bls_syn = [[[60.0, 110.0], [540.0, 110.0]], [[60.0, 210.0], [540.0, 210.0]]]
+        for style in ("dimmed", "clean_white", "raw_bbox"):
+            res = build_unlabeled_cutouts_from_predictions(
+                im_syn,
+                bls_syn,
+                alpha_np=alpha_syn,
+                poly_mode="auto",
+                crop_style=style,
+                include_crops=True,
+                include_mask_previews=True,
+                include_raw_preview=True,
+            )
+            self.assertEqual(res["schemaVersion"], SCHEMA_CUTOUTS)
+            self.assertEqual(res["polygon_source"], "orli_mask_viterbi")
+            self.assertEqual(res["n_lines"], 2)
+            self.assertTrue(res["lines"][0]["crop_url"].startswith("data:image/jpeg;base64,"))
+            self.assertIn("ink_mask", res["images"])
+
+        # 4. Package a tiny pico+mask model into bf16 artifact, load via OrliPipeline, and test HTTP server
+        cfg = OrliConfig(
+            model_variant="pico",
+            image_size=(640, 480),
+            max_predicted_lines=16,
+            enable_ink_mask=True,
+        )
+        m = OrliModel(cfg, pretrained_backbone=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            raw_ckpt = m.save_pretrained(Path(tmp) / "raw", filename="best_mask.safetensors")
+            art_dir = Path(tmp) / "artifact"
+            manifest = package_artifact(raw_ckpt, art_dir, dtype="bf16", image_size=(640, 480))
+            self.assertEqual(manifest["weight_dtype"], "bfloat16")
+            manifest_again = package_artifact(raw_ckpt, art_dir, dtype="bf16", image_size=(640, 480))
+            self.assertEqual(manifest["weights_sha256"], manifest_again["weights_sha256"])
+            self.assertTrue((art_dir / "model.safetensors").is_file())
+            self.assertTrue((art_dir / "config.json").is_file())
+            self.assertTrue((art_dir / "manifest.json").is_file())
+            self.assertTrue((art_dir / "Dockerfile.infer").is_file())
+            self.assertTrue((art_dir / "Dockerfile.infer.dockerignore").is_file())
+            self.assertTrue((art_dir / "requirements-infer.txt").is_file())
+
+            pipe = OrliPipeline(art_dir, device="cpu", precision="fp32", image_size=(640, 480), max_lines=4)
+            self.assertTrue(pipe.has_ink_mask)
+            w_ms = pipe.warmup()
+            self.assertGreaterEqual(w_ms, 0.0)
+
+            srv = create_server(pipe, host="127.0.0.1", port=0)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                # GET /health
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health") as r:
+                    health = json.loads(r.read())
+                self.assertEqual(health["status"], "ok")
+                self.assertTrue(health["enable_ink_mask"])
+
+                buf = io.BytesIO()
+                im_syn.save(buf, format="JPEG", quality=85)
+                img_b64 = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+                # POST /v1/cutouts
+                req_c = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/cutouts",
+                    data=json.dumps({"image_base64": img_b64, "crop_style": "clean_white", "max_lines": 4}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_c) as r:
+                    out_c = json.loads(r.read())
+                self.assertEqual(out_c["schemaVersion"], SCHEMA_CUTOUTS)
+                self.assertIn("lines", out_c)
+                self.assertTrue(out_c["has_ink_mask"])
+
+                # POST /v1/align
+                dummy_target = {
+                    "schemaVersion": "sample-page/1.0",
+                    "id": "test-page-1",
+                    "page": {"type": "note", "widthMm": 148, "heightMm": 210},
+                    "render": {"fontMm": 7.0, "lineStepMm": 10.0},
+                    "regions": [
+                        {
+                            "id": "r1",
+                            "order": 0,
+                            "lines": [
+                                {"id": "l1", "order": 0, "text": "שלום עולם", "baseline": [[10, 20], [90, 20]]},
+                            ],
+                        }
+                    ],
+                }
+                req_a = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/align",
+                    data=json.dumps({"image_base64": img_b64, "target_labels": dummy_target, "max_lines": 4}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_a) as r:
+                    out_a = json.loads(r.read())
+                self.assertEqual(out_a["schemaVersion"], SCHEMA_ALIGNED)
+                self.assertEqual(out_a["sample_id"], "test-page-1")
+                self.assertIn("aligned_lines", out_a)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

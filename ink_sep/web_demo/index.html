@@ -1,0 +1,660 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Strategy 2 Ink Separation — 100% In-Browser WebGPU / WASM Runtime</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --panel: #171a23;
+    --panel-alt: #1f2330;
+    --border: #2a3040;
+    --ink: #eef1f7;
+    --muted: #9aa4b8;
+    --accent: #38bdf8;
+    --accent-2: #a78bfa;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --err: #f87171;
+    --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    line-height: 1.45;
+  }
+  .wrap { max-width: 1460px; margin: 0 auto; padding: 18px 20px 44px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--border); margin-bottom: 16px;
+  }
+  .title-block h1 { margin: 0; font-size: 1.25rem; font-weight: 700; letter-spacing: -0.01em; }
+  .title-block p { margin: 3px 0 0; font-size: 0.85rem; color: var(--muted); }
+  .pill-row { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 600;
+    background: var(--panel-alt); border: 1px solid var(--border); color: var(--ink);
+  }
+  .pill.ok { border-color: rgba(52,211,153,0.45); color: var(--ok); }
+  .pill.warn { border-color: rgba(251,191,36,0.45); color: var(--warn); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 14px 16px; margin-bottom: 14px;
+  }
+  .controls {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
+  }
+  .ctrl-group { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  label.field {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 0.82rem; color: var(--muted);
+  }
+  select, input[type="number"] {
+    background: var(--panel-alt); color: var(--ink); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 9px; font-size: 0.83rem;
+  }
+  .btn {
+    appearance: none; cursor: pointer; font-weight: 600; font-size: 0.83rem;
+    padding: 7px 13px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel-alt); color: var(--ink); transition: border-color .15s, background .15s;
+  }
+  .btn:hover:not(:disabled) { border-color: var(--accent); background: #262c3d; }
+  .btn.primary { background: linear-gradient(135deg, #0284c7, #6366f1); border-color: transparent; color: #fff; }
+  .btn.primary:hover:not(:disabled) { filter: brightness(1.08); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  .dropzone {
+    margin-top: 12px; padding: 22px 16px; text-align: center;
+    border: 2px dashed var(--border); border-radius: var(--radius);
+    background: rgba(255,255,255,0.015); cursor: pointer; transition: border-color .15s, background .15s;
+  }
+  .dropzone.drag { border-color: var(--accent); background: rgba(56,189,248,0.08); }
+  .dropzone strong { display: block; font-size: 0.95rem; margin-bottom: 4px; }
+  .dropzone span { font-size: 0.82rem; color: var(--muted); }
+
+  .progress-wrap { margin-top: 12px; display: none; }
+  .progress-wrap.show { display: block; }
+  .progress-head { display: flex; justify-content: space-between; font-size: 0.82rem; color: var(--muted); margin-bottom: 5px; }
+  .progress-bar { height: 7px; border-radius: 999px; background: var(--panel-alt); overflow: hidden; }
+  .progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width .12s ease; }
+
+  .stats-row {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px;
+    margin-bottom: 14px;
+  }
+  .stat {
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 10px 12px;
+  }
+  .stat .k { font-size: 0.74rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .stat .v { font-size: 1.15rem; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .stat .s { font-size: 0.75rem; color: var(--muted); margin-top: 2px; }
+
+  .panel-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 12px;
+  }
+  .pane {
+    background: var(--panel-alt); border: 1px solid var(--border); border-radius: 9px; overflow: hidden;
+    display: flex; flex-direction: column;
+  }
+  .pane-hdr {
+    padding: 7px 10px; font-size: 0.79rem; font-weight: 600; color: var(--muted);
+    border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center;
+  }
+  .pane canvas {
+    width: 100%; height: auto; display: block;
+    background: repeating-conic-gradient(#242936 0% 25%, #1c202b 0% 50%) 50% / 16px 16px;
+    cursor: zoom-in;
+  }
+  .pane:hover { border-color: var(--accent); }
+  .cv-modal {
+    position: fixed; inset: 0; z-index: 9999; display: none; flex-direction: column;
+    background: rgba(10, 12, 17, 0.94); backdrop-filter: blur(4px); color: var(--ink);
+  }
+  .cv-modal.open { display: flex; }
+  .cv-modal-bar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .cv-modal-title { font-size: 0.88rem; font-weight: 600; display: flex; align-items: center; gap: 10px; }
+  .cv-modal-meta { font-size: 0.78rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .cv-modal-stage {
+    position: relative; flex: 1; overflow: hidden; cursor: grab; user-select: none; touch-action: none;
+    background: repeating-conic-gradient(#1a1e29 0% 25%, #131720 0% 50%) 50% / 20px 20px;
+  }
+  .cv-modal-stage.dragging { cursor: grabbing; }
+  .cv-modal-stage canvas {
+    position: absolute; top: 0; left: 0; transform-origin: 0 0;
+    box-shadow: 0 12px 48px rgba(0,0,0,0.65); background: #fff; pointer-events: none;
+  }
+  .cv-modal-stage canvas.pixelated { image-rendering: pixelated; }
+
+  .compare-box {
+    position: relative; width: 100%; max-width: 760px; margin: 0 auto;
+    border-radius: 9px; overflow: hidden; border: 1px solid var(--border);
+    user-select: none; touch-action: none; background: #fff;
+  }
+  .compare-box canvas { display: block; width: 100%; height: auto; }
+  .compare-top {
+    position: absolute; inset: 0; overflow: hidden; width: 50%;
+    border-right: 2px solid var(--accent);
+  }
+  .compare-top canvas { width: auto; height: 100%; max-width: none; }
+  .compare-range {
+    width: 100%; max-width: 760px; display: block; margin: 10px auto 0;
+  }
+  .error-box {
+    display: none; margin-top: 10px; padding: 10px 12px; border-radius: 8px;
+    background: rgba(248,113,113,0.12); border: 1px solid rgba(248,113,113,0.45);
+    color: #fecaca; font-size: 0.84rem; white-space: pre-wrap;
+  }
+  .error-box.show { display: block; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 12px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+  .seg { display: inline-flex; background: var(--panel-alt); padding: 3px; border-radius: 8px; border: 1px solid var(--border); gap: 3px; }
+  .seg button {
+    border: 0; background: transparent; color: var(--muted); font-size: 0.8rem; font-weight: 600;
+    padding: 5px 11px; border-radius: 6px; cursor: pointer;
+  }
+  .seg button.active { background: var(--accent); color: #07131d; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="title-block">
+      <h1>Strategy 2 Ink Separation · In-Browser Runtime</h1>
+      <p>100% client-side ONNX Runtime Web (Stage 1 v2 ConvNeXt-Tiny FPN → Paper-Fill ROIs → Stage 2 v14b 9-ch R_lum InkSep-UNet) · Zero server inference</p>
+    </div>
+    <div class="pill-row">
+      <span id="pillGpu" class="pill"><span class="dot"></span>Probing WebGPU…</span>
+      <span id="pillActive" class="pill"><span class="dot"></span>Not loaded</span>
+      <span id="pillWasm" class="pill">WASM threads: …</span>
+    </div>
+  </header>
+
+  <div class="card">
+    <div class="controls">
+      <div class="ctrl-group">
+        <label class="field">
+          Backend
+          <select id="backendMode">
+            <option value="auto" selected>Auto (WebGPU → WASM CPU)</option>
+            <option value="webgpu">Force WebGPU</option>
+            <option value="wasm">Force WASM (CPU)</option>
+          </select>
+        </label>
+        <label class="field">
+          Max Side
+          <select id="maxSide">
+            <option value="768">768 px (Fast)</option>
+            <option value="1024" selected>1024 px (Balanced)</option>
+            <option value="1280">1280 px (High Detail)</option>
+          </select>
+        </label>
+        <label class="field">
+          ROI Thresh
+          <input id="roiThresh" type="number" value="0.25" min="0.05" max="0.80" step="0.05" style="width:68px" />
+        </label>
+        <label class="field">
+          ROI Pad
+          <input id="roiPad" type="number" value="40" min="0" max="100" step="8" style="width:64px" />
+        </label>
+      </div>
+      <div class="ctrl-group">
+        <button id="btnDemo0p1" class="btn" type="button">Demo: 0_p1.jpg</button>
+        <button id="btnDemoW19" class="btn" type="button">Demo: 19_065ab3ac (Carpet)</button>
+        <button id="btnClearCache" class="btn" type="button" title="Clear cached ONNX models from Browser Cache API">Clear Cache</button>
+        <button id="btnRunAgain" class="btn primary" type="button" disabled>Re-run Current Image</button>
+      </div>
+    </div>
+
+    <div id="dropzone" class="dropzone" tabindex="0">
+      <strong>Drop any handwritten page photo here, or click to pick a file</strong>
+      <span>Runs completely inside your browser tab (WebGPU GPU acceleration with automatic WASM CPU fallback). Images never leave your device.</span>
+      <input id="fileInput" type="file" accept="image/*" style="display:none" />
+    </div>
+
+    <div id="progressWrap" class="progress-wrap">
+      <div class="progress-head">
+        <span id="progressText">Preparing…</span>
+        <span id="progressPct">0%</span>
+      </div>
+      <div class="progress-bar"><div id="progressFill" class="progress-fill"></div></div>
+    </div>
+    <div id="errorBox" class="error-box"></div>
+  </div>
+
+  <div id="statsRow" class="stats-row" style="display:none">
+    <div class="stat"><div class="k">Active Runtime</div><div class="v" id="stProvider">—</div><div class="s" id="stLoad">Model init</div></div>
+    <div class="stat"><div class="k">Total Inference</div><div class="v" id="stTotal">—</div><div class="s" id="stDims">Image size</div></div>
+    <div class="stat"><div class="k">Stage 1 (Page + ROIs)</div><div class="v" id="stS1">—</div><div class="s" id="stRois">—</div></div>
+    <div class="stat"><div class="k">Paper-Fill (JS EDT)</div><div class="v" id="stPrep">—</div><div class="s">Exact 2D EDT + σ=4</div></div>
+    <div class="stat"><div class="k">Stage 2 (v14b Local)</div><div class="v" id="stS2">—</div><div class="s" id="stTiles">—</div></div>
+    <div class="stat"><div class="k">Recovered Ink</div><div class="v" id="stInk">—</div><div class="s">On blank canvas</div></div>
+  </div>
+
+  <div id="resultsCard" class="card" style="display:none">
+    <div class="tabs">
+      <div class="seg">
+        <button id="tabAll" class="active" type="button">5-Stage Pipeline</button>
+        <button id="tabCompare" type="button">Before / After Slider</button>
+      </div>
+      <div class="ctrl-group">
+        <button id="btnDlWhite" class="btn" type="button">Download Clean Ink (White PNG)</button>
+        <button id="btnDlAlpha" class="btn" type="button">Download Transparent Ink (RGBA PNG)</button>
+        <button id="btnDlSkel" class="btn" type="button">Download Skeleton PNG</button>
+      </div>
+    </div>
+
+    <div id="viewAll" class="panel-grid">
+      <div class="pane"><div class="pane-hdr"><span>1. Input Photo</span><span id="lblInput"></span></div><canvas id="cvInput"></canvas></div>
+      <div class="pane"><div class="pane-hdr"><span>2. Stage 1 ROIs &amp; Page Mask</span><span id="lblS1"></span></div><canvas id="cvStage1"></canvas></div>
+      <div class="pane"><div class="pane-hdr"><span>3. Paper-Filled ROI → Stage 2</span><span>p_page ≥ 0.50</span></div><canvas id="cvPaper"></canvas></div>
+      <div class="pane"><div class="pane-hdr"><span>4. Clean Ink on Blank Canvas (α̂)</span><span id="lblInk"></span></div><canvas id="cvAlpha"></canvas></div>
+      <div class="pane"><div class="pane-hdr"><span>5. Ink + Skeleton Overlay</span><span>cyan α / rose skel</span></div><canvas id="cvOverlay"></canvas></div>
+    </div>
+
+    <div id="viewCompare" style="display:none">
+      <div class="compare-box" id="compareBox">
+        <canvas id="cvCmpAfter"></canvas>
+        <div class="compare-top" id="compareTop"><canvas id="cvCmpBefore"></canvas></div>
+      </div>
+      <input id="compareSlider" class="compare-range" type="range" min="0" max="100" value="50" />
+    </div>
+  </div>
+</div>
+
+<script type="module">
+  import {
+    BrowserInkSepEngine,
+    probeRuntimeCapabilities,
+    clearModelCache,
+    drawRgbToCanvas,
+    drawStage1OverlayToCanvas,
+    drawCleanInkToCanvas,
+    drawInkOverlayToCanvas,
+  } from './pipeline.js';
+
+  const engine = new BrowserInkSepEngine();
+  let currentImage = null;
+  let currentName = 'image';
+  let lastResult = null;
+  let busy = false;
+
+  const $ = (id) => document.getElementById(id);
+  const pillGpu = $('pillGpu');
+  const pillActive = $('pillActive');
+  const pillWasm = $('pillWasm');
+  const progressWrap = $('progressWrap');
+  const progressText = $('progressText');
+  const progressPct = $('progressPct');
+  const progressFill = $('progressFill');
+  const errorBox = $('errorBox');
+
+  function setProgress(text, frac) {
+    progressWrap.classList.add('show');
+    progressText.textContent = text;
+    const p = Math.max(0, Math.min(100, Math.round(frac * 100)));
+    progressPct.textContent = `${p}%`;
+    progressFill.style.width = `${p}%`;
+  }
+
+  function setError(msg) {
+    if (!msg) {
+      errorBox.classList.remove('show');
+      errorBox.textContent = '';
+    } else {
+      errorBox.classList.add('show');
+      errorBox.textContent = String(msg);
+    }
+  }
+
+  function setBusy(v) {
+    busy = v;
+    $('btnDemo0p1').disabled = v;
+    $('btnDemoW19').disabled = v;
+    $('btnRunAgain').disabled = v || !currentImage;
+    $('backendMode').disabled = v;
+  }
+
+  // Probe hardware capabilities on load
+  const caps = await probeRuntimeCapabilities();
+  if (caps.webgpuAvailable) {
+    pillGpu.className = 'pill ok';
+    pillGpu.innerHTML = `<span class="dot"></span>WebGPU Ready (${caps.shaderF16 ? 'f16 + f32' : 'f32'})`;
+    pillGpu.title = caps.adapterDesc;
+  } else {
+    pillGpu.className = 'pill warn';
+    pillGpu.innerHTML = `<span class="dot"></span>WebGPU Unavailable (WASM CPU)`;
+    pillGpu.title = caps.adapterDesc;
+  }
+  pillWasm.textContent = `WASM SIMD · ${caps.wasmThreads} thread${caps.wasmThreads === 1 ? '' : 's'}${caps.crossOriginIsolated ? ' (COI)' : ''}`;
+
+  async function processImage(img, name) {
+    if (busy) return;
+    currentImage = img;
+    currentName = name || 'image';
+    setError('');
+    setBusy(true);
+
+    try {
+      const mode = $('backendMode').value;
+      await engine.ensureLoaded(mode, (msg, frac) => setProgress(msg, frac * 0.45));
+
+      const epUpper = String(engine.activeProvider || 'unknown').toUpperCase();
+      pillActive.className = epUpper.includes('WEBGPU') ? 'pill ok' : 'pill warn';
+      pillActive.innerHTML = `<span class="dot"></span>Active: ${epUpper}`;
+
+      const res = await engine.runPipeline(
+        img,
+        {
+          maxSide: Number($('maxSide').value),
+          roiThresh: Number($('roiThresh').value),
+          roiPad: Number($('roiPad').value),
+        },
+        (msg, frac) => setProgress(msg, 0.45 + frac * 0.55)
+      );
+      lastResult = res;
+      renderResult(res);
+      setProgress(`Complete on ${epUpper} in ${res.stats.totalMs} ms`, 1.0);
+    } catch (err) {
+      console.error(err);
+      setError(`Inference failed: ${err?.message || err}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function renderResult(res) {
+    const { width: W, height: H, stats } = res;
+    $('statsRow').style.display = 'grid';
+    $('resultsCard').style.display = 'block';
+
+    $('stProvider').textContent = String(stats.provider || '').toUpperCase();
+    $('stLoad').textContent = `Init ${engine.loadMs} ms · ${engine.cachedModels.stage1 && engine.cachedModels.stage2 ? 'cached' : 'fresh'}`;
+    $('stTotal').textContent = `${stats.totalMs} ms`;
+    $('stDims').textContent = `${res.origW}×${res.origH} → ${W}×${H}`;
+    $('stS1').textContent = `${stats.stage1Ms} ms`;
+    $('stRois').textContent = `${stats.nRois} ROI${stats.nRois === 1 ? '' : 's'} (${stats.roiAreaPct}% area) · ${stats.stage1Grid}`;
+    $('stPrep').textContent = `${stats.prepMs} ms`;
+    $('stS2').textContent = `${stats.stage2Ms} ms`;
+    $('stTiles').textContent = `${stats.nTiles} tile${stats.nTiles === 1 ? '' : 's'} (384²)`;
+    $('stInk').textContent = `${stats.predInkPct}%`;
+
+    $('lblInput').textContent = `${W}×${H}`;
+    $('lblS1').textContent = `${stats.nRois} ROI(s)`;
+    $('lblInk').textContent = `${stats.predInkPct}% ink`;
+
+    drawRgbToCanvas($('cvInput'), res.rgbU8, W, H);
+    drawStage1OverlayToCanvas($('cvStage1'), res.rgbU8, res.pInk, res.pPage, res.rois, W, H, Number($('roiThresh').value));
+    drawRgbToCanvas($('cvPaper'), res.paperCanvasRgb, W, H);
+    drawCleanInkToCanvas($('cvAlpha'), res.alphaCanvas, W, H, false);
+    drawInkOverlayToCanvas($('cvOverlay'), res.rgbU8, res.alphaCanvas, res.skelCanvas, W, H);
+
+    // Before / After compare canvases
+    drawCleanInkToCanvas($('cvCmpAfter'), res.alphaCanvas, W, H, false);
+    drawRgbToCanvas($('cvCmpBefore'), res.rgbU8, W, H);
+    syncCompareWidth();
+
+    // Expose latest stats on window for automated verification
+    window.__inkSepLastResult = { name: currentName, stats, width: W, height: H, caps };
+  }
+
+  function syncCompareWidth() {
+    const after = $('cvCmpAfter');
+    const before = $('cvCmpBefore');
+    const w = after.getBoundingClientRect().width;
+    if (w > 0) before.style.width = `${w}px`;
+  }
+  window.addEventListener('resize', syncCompareWidth);
+
+  $('compareSlider').addEventListener('input', (e) => {
+    $('compareTop').style.width = `${e.target.value}%`;
+  });
+
+  $('tabAll').addEventListener('click', () => {
+    $('tabAll').classList.add('active');
+    $('tabCompare').classList.remove('active');
+    $('viewAll').style.display = 'grid';
+    $('viewCompare').style.display = 'none';
+  });
+  $('tabCompare').addEventListener('click', () => {
+    $('tabCompare').classList.add('active');
+    $('tabAll').classList.remove('active');
+    $('viewAll').style.display = 'none';
+    $('viewCompare').style.display = 'block';
+    requestAnimationFrame(syncCompareWidth);
+  });
+
+  function loadUrlAndRun(url, label) {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => processImage(img, label);
+    img.onerror = () => setError(`Could not load sample image: ${url}`);
+    img.src = url;
+  }
+
+  function loadFileAndRun(file) {
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      processImage(img, file.name);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      setError(`Could not decode image file: ${file.name}`);
+    };
+    img.src = url;
+  }
+
+  const dropzone = $('dropzone');
+  const fileInput = $('fileInput');
+  dropzone.addEventListener('click', () => fileInput.click());
+  dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('drag'); });
+  dropzone.addEventListener('dragleave', () => dropzone.classList.remove('drag'));
+  dropzone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dropzone.classList.remove('drag');
+    const file = e.dataTransfer?.files?.[0];
+    if (file) loadFileAndRun(file);
+  });
+  fileInput.addEventListener('change', (e) => {
+    const file = e.target.files?.[0];
+    if (file) loadFileAndRun(file);
+    fileInput.value = '';
+  });
+
+  $('btnDemo0p1').addEventListener('click', () => loadUrlAndRun('./demo/0_p1.jpg', '0_p1.jpg'));
+  $('btnDemoW19').addEventListener('click', () => loadUrlAndRun('./demo/19_065ab3ac_1_p1.jpg', '19_065ab3ac_1_p1.jpg'));
+  $('btnRunAgain').addEventListener('click', () => { if (currentImage) processImage(currentImage, currentName); });
+  $('btnClearCache').addEventListener('click', async () => {
+    await clearModelCache();
+    await engine.dispose();
+    engine._stage1Bytes = null;
+    engine._stage2Bytes = null;
+    pillActive.className = 'pill';
+    pillActive.innerHTML = '<span class="dot"></span>Cache cleared';
+  });
+
+  function downloadCanvas(canvas, suffix) {
+    const a = document.createElement('a');
+    a.href = canvas.toDataURL('image/png');
+    const stem = currentName.replace(/\.[^.]+$/, '');
+    a.download = `${stem}_${suffix}.png`;
+    a.click();
+  }
+  $('btnDlWhite').addEventListener('click', () => { if (lastResult) downloadCanvas($('cvAlpha'), 'clean_ink'); });
+  $('btnDlAlpha').addEventListener('click', () => {
+    if (!lastResult) return;
+    const c = document.createElement('canvas');
+    drawCleanInkToCanvas(c, lastResult.alphaCanvas, lastResult.width, lastResult.height, true);
+    downloadCanvas(c, 'clean_ink_rgba');
+  });
+  $('btnDlSkel').addEventListener('click', () => {
+    if (!lastResult) return;
+    const c = document.createElement('canvas');
+    drawCleanInkToCanvas(c, lastResult.skelCanvas, lastResult.width, lastResult.height, false);
+    downloadCanvas(c, 'skeleton');
+  });
+
+  // Full-Screen Zoomable Canvas Inspector Modal (click any pipeline canvas)
+  const cvModal = document.getElementById('cvModal');
+  const cvStage = document.getElementById('cvModalStage');
+  const cvZoom = document.getElementById('cvModalCanvas');
+  const cvTitle = document.getElementById('cvModalTitle');
+  const cvMeta = document.getElementById('cvModalMeta');
+  const cvBtnPix = document.getElementById('cvModalPix');
+  const panelCanvases = [
+    { id: 'cvInput', label: '1. Input Photo' },
+    { id: 'cvStage1', label: '2. Stage 1 ROIs & Page Mask' },
+    { id: 'cvPaper', label: '3. Paper-Filled ROI → Stage 2' },
+    { id: 'cvAlpha', label: '4. Clean Ink on Blank Canvas (α̂)' },
+    { id: 'cvOverlay', label: '5. Ink + Skeleton Overlay' },
+  ];
+  let mIdx = 0, mScale = 1, mTx = 0, mTy = 0, mDrag = false, mDx = 0, mDy = 0, mPix = false;
+
+  function applyModalTransform() {
+    cvZoom.style.transform = `translate(${mTx}px, ${mTy}px) scale(${mScale})`;
+    cvZoom.classList.toggle('pixelated', mPix || mScale >= 2.5);
+    cvBtnPix.classList.toggle('primary', mPix);
+    cvMeta.textContent = `${cvZoom.width}×${cvZoom.height}px · ${Math.round(mScale * 100)}% · ${mIdx + 1}/${panelCanvases.length}`;
+  }
+  function fitModalCanvas() {
+    const r = cvStage.getBoundingClientRect();
+    if (!cvZoom.width || !cvZoom.height || !r.width || !r.height) return;
+    mScale = Math.min((r.width - 32) / cvZoom.width, (r.height - 32) / cvZoom.height, 4.0);
+    mTx = (r.width - cvZoom.width * mScale) / 2;
+    mTy = (r.height - cvZoom.height * mScale) / 2;
+    applyModalTransform();
+  }
+  function nativeModalCanvas() {
+    const r = cvStage.getBoundingClientRect();
+    mScale = 1.0;
+    mTx = (r.width - cvZoom.width) / 2;
+    mTy = (r.height - cvZoom.height) / 2;
+    applyModalTransform();
+  }
+  function zoomModalAt(factor, cx, cy) {
+    const next = Math.max(0.15, Math.min(20, mScale * factor));
+    const ratio = next / mScale;
+    mTx = cx - (cx - mTx) * ratio;
+    mTy = cy - (cy - mTy) * ratio;
+    mScale = next;
+    applyModalTransform();
+  }
+  function renderModalPanel(idx, preserveView = false) {
+    mIdx = (idx + panelCanvases.length) % panelCanvases.length;
+    const item = panelCanvases[mIdx];
+    const src = $(item.id);
+    if (!src || !src.width || !src.height) return;
+    cvTitle.textContent = item.label;
+    cvZoom.width = src.width;
+    cvZoom.height = src.height;
+    cvZoom.getContext('2d').drawImage(src, 0, 0);
+    if (!preserveView) fitModalCanvas();
+    else applyModalTransform();
+  }
+  function openCanvasModal(idx) {
+    if (!lastResult) return;
+    cvModal.classList.add('open');
+    document.body.style.overflow = 'hidden';
+    renderModalPanel(idx, false);
+  }
+  function closeCanvasModal() {
+    cvModal.classList.remove('open');
+    document.body.style.overflow = '';
+  }
+
+  panelCanvases.forEach((p, idx) => {
+    const el = $(p.id);
+    if (el) el.addEventListener('click', () => openCanvasModal(idx));
+  });
+  cvStage.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const r = cvStage.getBoundingClientRect();
+    zoomModalAt(e.deltaY < 0 ? 1.18 : 1 / 1.18, e.clientX - r.left, e.clientY - r.top);
+  }, { passive: false });
+  cvStage.addEventListener('pointerdown', (e) => {
+    mDrag = true; mDx = e.clientX - mTx; mDy = e.clientY - mTy;
+    cvStage.classList.add('dragging');
+    cvStage.setPointerCapture(e.pointerId);
+  });
+  cvStage.addEventListener('pointermove', (e) => {
+    if (!mDrag) return;
+    mTx = e.clientX - mDx; mTy = e.clientY - mDy;
+    applyModalTransform();
+  });
+  const endMDrag = () => { mDrag = false; cvStage.classList.remove('dragging'); };
+  cvStage.addEventListener('pointerup', endMDrag);
+  cvStage.addEventListener('pointercancel', endMDrag);
+  cvStage.addEventListener('dblclick', (e) => {
+    const r = cvStage.getBoundingClientRect();
+    if (Math.abs(mScale - 1.0) < 0.05) zoomModalAt(2.5, e.clientX - r.left, e.clientY - r.top);
+    else nativeModalCanvas();
+  });
+
+  $('cvModalPrev').addEventListener('click', () => renderModalPanel(mIdx - 1, true));
+  $('cvModalNext').addEventListener('click', () => renderModalPanel(mIdx + 1, true));
+  $('cvModalOut').addEventListener('click', () => { const r = cvStage.getBoundingClientRect(); zoomModalAt(1 / 1.35, r.width / 2, r.height / 2); });
+  $('cvModalIn').addEventListener('click', () => { const r = cvStage.getBoundingClientRect(); zoomModalAt(1.35, r.width / 2, r.height / 2); });
+  $('cvModalFit').addEventListener('click', fitModalCanvas);
+  $('cvModal100').addEventListener('click', nativeModalCanvas);
+  cvBtnPix.addEventListener('click', () => { mPix = !mPix; applyModalTransform(); });
+  $('cvModalClose').addEventListener('click', closeCanvasModal);
+  window.addEventListener('keydown', (e) => {
+    if (!cvModal.classList.contains('open')) return;
+    if (e.key === 'Escape') { e.preventDefault(); closeCanvasModal(); }
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); renderModalPanel(mIdx - 1, true); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); renderModalPanel(mIdx + 1, true); }
+    else if (e.key === '+' || e.key === '=') { e.preventDefault(); $('cvModalIn').click(); }
+    else if (e.key === '-') { e.preventDefault(); $('cvModalOut').click(); }
+    else if (e.key === '0') { e.preventDefault(); fitModalCanvas(); }
+    else if (e.key === '1') { e.preventDefault(); nativeModalCanvas(); }
+  });
+
+  // Expose helper for programmatic browser verification
+  window.__inkSepRunDemo = (url, mode = 'auto') => {
+    $('backendMode').value = mode;
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => processImage(img, url.split('/').pop()).then(() => resolve(window.__inkSepLastResult)).catch(reject);
+      img.onerror = (e) => reject(e);
+      img.src = url;
+    });
+  };
+</script>
+
+<!-- Full-Screen Zoomable Canvas Inspector Modal -->
+<div id="cvModal" class="cv-modal" role="dialog" aria-modal="true" aria-label="Full-resolution canvas inspector">
+  <div class="cv-modal-bar">
+    <div class="cv-modal-title">
+      <span id="cvModalTitle">Canvas Inspector</span>
+      <span id="cvModalMeta" class="cv-modal-meta"></span>
+    </div>
+    <div class="ctrl-group">
+      <button id="cvModalPrev" class="btn" type="button" title="Previous panel (←)">◀ Prev</button>
+      <button id="cvModalNext" class="btn" type="button" title="Next panel (→)">Next ▶</button>
+      <button id="cvModalOut" class="btn" type="button" title="Zoom out (-)">−</button>
+      <button id="cvModalIn" class="btn" type="button" title="Zoom in (+)">+</button>
+      <button id="cvModalFit" class="btn" type="button" title="Fit to screen (0)">Fit</button>
+      <button id="cvModal100" class="btn" type="button" title="Native 1:1 pixels (1)">1:1</button>
+      <button id="cvModalPix" class="btn" type="button" title="Toggle crisp pixel rendering">Pixelated</button>
+      <button id="cvModalClose" class="btn" type="button" title="Close (Esc)">✕ Close</button>
+    </div>
+  </div>
+  <div id="cvModalStage" class="cv-modal-stage">
+    <canvas id="cvModalCanvas"></canvas>
+  </div>
+</div>
+</body>
+</html>

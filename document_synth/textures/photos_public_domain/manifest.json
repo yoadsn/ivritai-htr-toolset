@@ -1,0 +1,154 @@
+[
+  {
+    "file": "wood/old-plywood-with-knots-texture.jpg",
+    "source_page": "https://www.photos-public-domain.com/2018/07/10/old-plywood-with-knots-texture/",
+    "image_url": "https://www.photos-public-domain.com/wp-content/uploads/2018/07/old-plywood-with-knots-texture.jpg",
+    "rights": "Photos Public Domain states photos are released into the public domain",
+    "sha256": "47ca0c2c0898a0a482ddd5215d78d6f2e42185b392e10d8c9c706a5ed0ddc6eb",
+    "split": "train"
+  },
+  {
+    "file": "wood/wood-grain-with-knot-and-scratches-texture.jpg",
+    "source_page": "https://www.photos-public-domain.com/2018/06/30/wood-grain-with-knot-and-scratches-texture/",
+    "image_url": "https://www.photos-public-domain.com/wp-content/uploads/2018/06/wood-grain-with-knot-and-scratches-texture.jpg",
+    "rights": "Photos Public Domain states photos are released into the public domain",
+    "sha256": "8c3287b5efb932c397b265c255d77ae06abd320b8c6db5cd9fad504fad18c9e2",
+    "split": "train"
+  },
+  {
+    "file": "wood/knot-in-wood-grain-texture.jpg",
+    "source_page": "https://www.photos-public-domain.com/2018/07/31/knot-in-wood-grain-texture/",
+    "image_url": "https://www.photos-public-domain.com/wp-content/uploads/2018/07/knot-in-wood-grain-texture.jpg",
+    "rights": "Photos Public Domain states photos are released into the public domain",
+    "sha256": "ac4cd5a6ead409e1cc402c236d128e15eb5328821637b4761e817a8ca697dff7",
+    "split": "holdout"
+  },
+  {
+    "file": "plastic/woven-plastic-texture-silver.jpg",
+    "source_page": "https://www.photos-public-domain.com/2018/10/08/woven-plastic-texture-silver/",
+    "image_url": "https://www.photos-public-domain.com/wp-content/uploads/2018/10/woven-plastic-texture-silver.jpg",
+    "rights": "Photos Public Domain states photos are released into the public domain",
+    "sha256": "06ae2c0a914e6f3b147a1f77f961102706a74392377416a6514f1c79cab0d13b",
+    "split": "train"
+  },
+  {
+    "file": "plastic/bumpy-dark-purple-plastic-texture.jpg",
+    "source_page": "https://www.photos-public-domain.com/2013/11/13/bumpy-dark-purple-plastic-texture/",
+    "image_url": "https://www.photos-public-domain.com/wp-content/uploads/2013/11/bumpy-dark-purple-plastic-texture.jpg",
+    "rights": "Photos Public Domain states photos are released into the public domain",
+    "sha256": "01a6dd4a1df618bbf1086767ff844b9ec0ab0d403b7d9da02b1d1a2bb274d7d8",
+    "split": "holdout"
+  },
+  {
+    "file": "glass/dimpled-ice-on-glass-texture-colorized-teal.jpg",
+    "source_page": "https://www.photos-public-domain.com/2015/01/04/dimpled-ice-on-glass-texture-colorized-teal/",
+    "image_url": "https://www.photos-public-domain.com/wp-content/uploads/2015/01/dimpled-ice-on-glass-texture-colorized-teal.jpg",
+    "rights": "Photos Public Domain states photos are released into the public domain",
+    "sha256": "95640b458129fb3fa27a74f37952947f94d60c5e092b00599a3371bd64250407",
+    "split": "train"
+  },
+  {
+    "file": "leather/brown-faux-leather-texture.jpg",
+    "source_page": "https://www.photos-public-domain.com/2018/08/10/brown-faux-leather-texture-2/",
+    "image_url": "https://www.photos-public-domain.com/wp-content/uploads/2018/08/brown-faux-leather-texture.jpg",
+    "rights": "Photos Public Domain states photos are released into the public domain",
+    "sha256": "4fc1537a5fd1d49780edd89943dca25738651d1d2e247c24d906e882901df651",
+    "split": "train"
+  },
+  {
+    "file": "leather/white-faux-leather-texture.jpg",
+    "source_page": "https://www.photos-public-domain.com/2018/08/23/white-faux-leather-texture-2/",
+    "image_url": "https://www.photos-public-domain.com/wp-content/uploads/2018/08/white-faux-leather-texture.jpg",
+    "rights": "Photos Public Domain states photos are released into the public domain",
+    "sha256": "28e6db26d5c1b0bb1b9079eaae8513b9c454e144b4eba97660d925968464b720",
+    "split": "train"
+  },
+  {
+    "file": "leather/tan-faux-leather-texture.jpg",
+    "source_page": "https://www.photos-public-domain.com/2012/02/28/tan-faux-leather-texture/",
+    "image_url": "https://www.photos-public-domain.com/wp-content/uploads/2012/02/tan-faux-leather-texture.jpg",
+    "rights": "Photos Public Domain states photos are released into the public domain",
+    "sha256": "d2f70417ea0dc0551604e75fbd4f184c9b01f40a5cd5f9723081ef3ddac795d2",
+    "split": "holdout"
+  },
+  {
+    "file": "fabric/tan-variegated-knit-fabric-texture.jpg",
+    "source_page": "https://www.photos-public-domain.com/2018/07/31/tan-variegated-knit-fabric-texture/",
+    "image_url": "https://www.photos-public-domain.com/wp-content/uploads/2018/07/tan-variegated-knit-fabric-texture.jpg",
+    "rights": "Site states photos are released into the public domain",
+    "sha256": "fe0c594ed892f9d606a61e921dc395da1fed74f5fb8e450ba3d14194962ba26c",
+    "split": "train"
+  },
+  {
+    "file": "fabric/gray-variegated-knit-fabric-texture.jpg",
+    "source_page": "https://www.photos-public-domain.com/2018/07/31/gray-variegated-knit-fabric-texture/",
+    "image_url": "https://www.photos-public-domain.com/wp-content/uploads/2018/07/gray-variegated-knit-fabric-texture.jpg",
+    "rights": "Site states photos are released into the public domain",
+    "sha256": "a8d12134735926312e49ac549c90810a2d4ae1bbfb379b3c74aa93ed93ff9d66",
+    "split": "holdout"
+  },
+  {
+    "file": "fabric/striped-brown-upholstery-fabric-texture.jpg",
+    "source_page": "https://www.photos-public-domain.com/2018/10/15/striped-brown-upholstery-fabric-texture/",
+    "image_url": "https://www.photos-public-domain.com/wp-content/uploads/2018/10/striped-brown-upholstery-fabric-texture.jpg",
+    "rights": "Site states photos are released into the public domain",
+    "sha256": "8d2000211131a9c96e5ff43ec1df4045dc565c77c289bb57b69ce606c9718c15",
+    "split": "train"
+  },
+  {
+    "file": "fabric/black-and-white-striped-fabric-texture.jpg",
+    "source_page": "https://www.photos-public-domain.com/2017/11/17/black-and-white-striped-fabric-texture-2/",
+    "image_url": "https://www.photos-public-domain.com/wp-content/uploads/2017/11/black-and-white-striped-fabric-texture.jpg",
+    "rights": "Site states photos are released into the public domain",
+    "sha256": "df1cb834b6d20194f88a1b16ed476f699ecc983217263e7692cc81f0c2fa97be",
+    "split": "holdout"
+  },
+  {
+    "file": "carpet/gray-and-white-loop-pile-carpet-texture.jpg",
+    "source_page": "https://www.photos-public-domain.com/2017/10/31/gray-and-white-loop-pile-carpet-texture/",
+    "image_url": "https://www.photos-public-domain.com/wp-content/uploads/2017/10/gray-and-white-loop-pile-carpet-texture.jpg",
+    "rights": "Photos Public Domain states photos are released into the public domain",
+    "sha256": "8df3987792010691f3d4d029a73e1ce959149c3a5f85747a0b12173194e9e340",
+    "split": "train"
+  },
+  {
+    "file": "carpet/black-loop-pile-carpet-texture.jpg",
+    "source_page": "https://www.photos-public-domain.com/2017/08/01/black-loop-pile-carpet-texture/",
+    "image_url": "https://www.photos-public-domain.com/wp-content/uploads/2017/08/black-loop-pile-carpet-texture.jpg",
+    "rights": "Photos Public Domain states photos are released into the public domain",
+    "sha256": "1d7ae132d76c7b891546e04bfa1aa3572904628d51c03a2363d9cdd77c4a7c2e",
+    "split": "train"
+  },
+  {
+    "file": "carpet/brown-shag-carpeting-texture.jpg",
+    "source_page": "https://www.photos-public-domain.com/2011/03/21/brown-shag-carpeting-texture/",
+    "image_url": "https://www.photos-public-domain.com/wp-content/uploads/2011/03/brown-shag-carpeting-texture.jpg",
+    "rights": "Photos Public Domain states photos are released into the public domain",
+    "sha256": "300ae1f77bb26f438f4d696e1b30fbe2315f6203c1662d63f57605e6b1861ac5",
+    "split": "train"
+  },
+  {
+    "file": "fabric/black-and-white-striped-fabric-texture-2014.jpg",
+    "source_page": "https://www.photos-public-domain.com/2014/04/09/black-and-white-striped-fabric-texture/",
+    "image_url": "https://www.photos-public-domain.com/wp-content/uploads/2014/04/black-and-white-striped-fabric-texture.jpg",
+    "rights": "Photos Public Domain states photos are released into the public domain",
+    "sha256": "a68a2a068851840de38ad497ad02780fb656a532394ab22955112782ddec80b1",
+    "split": "train"
+  },
+  {
+    "file": "fabric/blue-and-white-striped-fabric-texture.jpg",
+    "source_page": "https://www.photos-public-domain.com/2017/05/06/blue-and-white-striped-fabric-texture/",
+    "image_url": "https://www.photos-public-domain.com/wp-content/uploads/2017/05/blue-and-white-striped-fabric-texture.jpg",
+    "rights": "Photos Public Domain states photos are released into the public domain",
+    "sha256": "7799e43516038bc7439c24fb83617be50db418486a3c02ddb3022ba0e3736486",
+    "split": "train"
+  },
+  {
+    "file": "fabric/striped-fabric-texture-red-on-white.jpg",
+    "source_page": "https://www.photos-public-domain.com/2012/06/24/striped-fabric-texture-red-on-white/",
+    "image_url": "https://www.photos-public-domain.com/wp-content/uploads/2012/06/striped-fabric-texture-red-on-white.jpg",
+    "rights": "Photos Public Domain states photos are released into the public domain",
+    "sha256": "c5b2e66f9f62da6b151301412720ae25d5d13107850b5feeac38030e96a03408",
+    "split": "train"
+  }
+]

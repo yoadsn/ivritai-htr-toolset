@@ -1,0 +1,187 @@
+[
+  {
+    "id": "kalam",
+    "style": "hand",
+    "file": "Kalam-Regular.ttf",
+    "size_bytes": 427360,
+    "sha256": "57cecb63d4608019371954274ae1d8c397764debd5b19d4a33c1efa4dc923c0b",
+    "license": "SIL Open Font License 1.1",
+    "license_url": "https://github.com/google/fonts/blob/main/ofl/kalam/OFL.txt",
+    "source_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/kalam/Kalam-Regular.ttf",
+    "coverage": {
+      "ascii": "xyf0123+-=",
+      "greek": "π",
+      "ops": "∫∑∏∂∞≤≥≠≈±×·"
+    }
+  },
+  {
+    "id": "patrick_hand",
+    "style": "hand",
+    "file": "PatrickHand-Regular.ttf",
+    "size_bytes": 214772,
+    "sha256": "0f173b3e6cb6d1af25babf7f0057c5ac4ee11f9992b0469bb817e967ef4ad0fc",
+    "license": "SIL Open Font License 1.1",
+    "license_url": "https://github.com/google/fonts/blob/main/ofl/patrickhand/OFL.txt",
+    "source_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/patrickhand/PatrickHand-Regular.ttf",
+    "coverage": {
+      "ascii": "xyf0123+-=",
+      "greek": "λμπΩ",
+      "ops": "∫∑∞≤≥≠≈±×·"
+    }
+  },
+  {
+    "id": "architects_daughter",
+    "style": "hand",
+    "file": "ArchitectsDaughter-Regular.ttf",
+    "size_bytes": 43352,
+    "sha256": "6159718a08898e34bc1cb7354086141a5f9a70b73e54dbec27ead0d59a697359",
+    "license": "SIL Open Font License 1.1",
+    "license_url": "https://github.com/google/fonts/blob/main/ofl/architectsdaughter/OFL.txt",
+    "source_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/architectsdaughter/ArchitectsDaughter-Regular.ttf",
+    "coverage": {
+      "ascii": "xyf0123+-=",
+      "greek": "",
+      "ops": "±×"
+    }
+  },
+  {
+    "id": "caveat",
+    "style": "hand",
+    "file": "Caveat-Variable.ttf",
+    "size_bytes": 403648,
+    "sha256": "0bdb6b660482d31531b3945849fba5916b3ef8695da7024a9e6b9ee3c4157988",
+    "license": "SIL Open Font License 1.1",
+    "license_url": "https://github.com/google/fonts/blob/main/ofl/caveat/OFL.txt",
+    "source_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/caveat/Caveat%5Bwght%5D.ttf",
+    "coverage": {
+      "ascii": "xyf0123+-=",
+      "greek": "μ",
+      "ops": "≤≥≠≈±×·"
+    }
+  },
+  {
+    "id": "indie_flower",
+    "style": "hand",
+    "file": "IndieFlower-Regular.ttf",
+    "size_bytes": 108196,
+    "sha256": "ccc94b22b156e9c5dfe50fd051f01b097600b252c24473e624bb43a143140a94",
+    "license": "SIL Open Font License 1.1",
+    "license_url": "https://github.com/google/fonts/blob/main/ofl/indieflower/OFL.txt",
+    "source_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/indieflower/IndieFlower-Regular.ttf",
+    "coverage": {
+      "ascii": "xyf0123+-=",
+      "greek": "",
+      "ops": "≤≥≠≈±×·"
+    }
+  },
+  {
+    "id": "shadows_into_light",
+    "style": "hand",
+    "file": "ShadowsIntoLightTwo-Regular.ttf",
+    "size_bytes": 39396,
+    "sha256": "d2540170b1b1df3094de433b4632755ba91ecb65626202a3c8affd2245e08405",
+    "license": "SIL Open Font License 1.1",
+    "license_url": "https://github.com/google/fonts/blob/main/ofl/shadowsintolighttwo/OFL.txt",
+    "source_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/shadowsintolighttwo/ShadowsIntoLightTwo-Regular.ttf",
+    "coverage": {
+      "ascii": "xyf0123+-=",
+      "greek": "μ",
+      "ops": "±×"
+    }
+  },
+  {
+    "id": "stix_text_regular",
+    "style": "typeset_regular",
+    "file": "STIXTwoText-Variable.ttf",
+    "size_bytes": 418956,
+    "sha256": "7962b8b7811e6a896c9a91a0bccbb5241047770eb24d4997c5cb5fe21d5c0df2",
+    "license": "SIL Open Font License 1.1",
+    "license_url": "https://github.com/google/fonts/blob/main/ofl/stixtwotext/OFL.txt",
+    "source_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/stixtwotext/STIXTwoText%5Bwght%5D.ttf",
+    "coverage": {
+      "ascii": "xyf0123+-=",
+      "greek": "αβγδεθλμπσφωΔΣΩ",
+      "ops": "±×·ℝℂ"
+    }
+  },
+  {
+    "id": "stix_text_italic",
+    "style": "typeset_italic",
+    "file": "STIXTwoText-Italic-Variable.ttf",
+    "size_bytes": 454368,
+    "sha256": "88c0e2e316eaff56eddc9e51e4850317e2a1e490bbf758b2dec4793aedba9c74",
+    "license": "SIL Open Font License 1.1",
+    "license_url": "https://github.com/google/fonts/blob/main/ofl/stixtwotext/OFL.txt",
+    "source_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/stixtwotext/STIXTwoText-Italic%5Bwght%5D.ttf",
+    "coverage": {
+      "ascii": "xyf0123+-=",
+      "greek": "αβγδεθλμπσφωΔΣΩ",
+      "ops": "±×·ℝℂ"
+    }
+  },
+  {
+    "id": "stix_math",
+    "style": "typeset_math",
+    "file": "STIXTwoMath-Regular.ttf",
+    "size_bytes": 1517976,
+    "sha256": "562551b15b836e6e01d1b7350909baf3c8c8d83260c1190fbf4544333e6936de",
+    "license": "SIL Open Font License 1.1",
+    "license_url": "https://github.com/google/fonts/blob/main/ofl/stixtwomath/OFL.txt",
+    "source_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/stixtwomath/STIXTwoMath-Regular.ttf",
+    "coverage": {
+      "ascii": "xyf0123+-=",
+      "greek": "αβγδεθλμπσφωΔΣΩ",
+      "ops": "∫∑∏∂∇∞≤≥≠≈∈∀∃⇒⇔→±×·ℝℂ□"
+    }
+  },
+  {
+    "id": "eb_garamond_regular",
+    "style": "typeset_regular",
+    "file": "EBGaramond-Variable.ttf",
+    "size_bytes": 851176,
+    "sha256": "ef9512f92f6d579e5dc75af59a5a4b1b8b47d2eda89e00b954d44520e5369027",
+    "license": "SIL Open Font License 1.1",
+    "license_url": "https://github.com/google/fonts/blob/main/ofl/ebgaramond/OFL.txt",
+    "source_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/ebgaramond/EBGaramond%5Bwght%5D.ttf",
+    "coverage": {
+      "ascii": "xyf0123+-=",
+      "greek": "αβγδεθλμπσφωΔΣΩ",
+      "ops": "∫∑∏∂∇∞≤≥≠≈⇒→±×·□"
+    }
+  },
+  {
+    "id": "eb_garamond_italic",
+    "style": "typeset_italic",
+    "file": "EBGaramond-Italic-Variable.ttf",
+    "size_bytes": 754468,
+    "sha256": "bba2c4499c93c9612b90b9825d32b07da52fce2fe57562a1eb6b833553f93c4e",
+    "license": "SIL Open Font License 1.1",
+    "license_url": "https://github.com/google/fonts/blob/main/ofl/ebgaramond/OFL.txt",
+    "source_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/ebgaramond/EBGaramond-Italic%5Bwght%5D.ttf",
+    "coverage": {
+      "ascii": "xyf0123+-=",
+      "greek": "αβγδεθλμπσφωΔΣΩ",
+      "ops": "∫∑∏∂∇∞≤≥≠≈⇒→±×·□"
+    }
+  },
+  {
+    "id": "mynerve",
+    "style": "hand_greek",
+    "file": "Mynerve-Regular.ttf",
+    "size_bytes": 279224,
+    "sha256": "1844706b0020e74f1cc38810266f8c45741bd0d9b7beeb05a584caee11dbc63e",
+    "license": "SIL Open Font License 1.1",
+    "license_url": "https://github.com/google/fonts/blob/main/ofl/mynerve/OFL.txt",
+    "source_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/mynerve/Mynerve-Regular.ttf"
+  },
+  {
+    "id": "playpen_sans",
+    "style": "hand_greek",
+    "file": "PlaypenSans-Variable.ttf",
+    "size_bytes": 1567080,
+    "sha256": "e083f9da8be210e08ea982ab510894641aab37590e70620d6db73f8de881ec4a",
+    "license": "SIL Open Font License 1.1",
+    "license_url": "https://github.com/google/fonts/blob/main/ofl/playpensans/OFL.txt",
+    "source_url": "https://raw.githubusercontent.com/google/fonts/main/ofl/playpensans/PlaypenSans%5Bwght%5D.ttf"
+  }
+]
