@@ -47,6 +47,18 @@ DEFAULT_RUNS_DIR = Path(__file__).resolve().parent / "runs"
 
 # Available ORLI checkpoints for donated-sample evaluation & unlabeled line cutouts
 DONATED_MODEL_SPECS: dict[str, dict[str, Any]] = {
+    "snapir_layout_best": {
+        "label": "ORLI Snapir · Layout and lists · Best layout",
+        "path": DEFAULT_RUNS_DIR / "20261216_orli_lists_gutter" / "checkpoints" / "best_layout.safetensors",
+    },
+    "snapir_overall_best": {
+        "label": "ORLI Snapir · Layout and lists · Best overall (step 500)",
+        "path": DEFAULT_RUNS_DIR / "20261216_orli_lists_gutter" / "checkpoints" / "best.safetensors",
+    },
+    "snapir_final": {
+        "label": "ORLI Snapir · Layout and lists · Final (step 1000)",
+        "path": DEFAULT_RUNS_DIR / "20261216_orli_lists_gutter" / "checkpoints" / "latest.safetensors",
+    },
     "v2_cutout_best": {
         "label": "ORLI v2 + Cutout Head · Best Mask Step 1200 (Mask F1 92.5% · Bleed 0 FP · Baselines 98.94%)",
         "path": DEFAULT_RUNS_DIR / "20261214_orli_v2_cutout_mask_mps_1500" / "checkpoints" / "best_mask.safetensors",
@@ -62,18 +74,6 @@ DONATED_MODEL_SPECS: dict[str, dict[str, Any]] = {
     "v2_latest": {
         "label": "ORLI v2 · Step 2500 Final (98.59% F1 · Marg 99.97% · Bleed 100% · No Mask Head)",
         "path": DEFAULT_RUNS_DIR / "20261213_orli_hebrew_v2_mps_2500" / "checkpoints" / "latest.safetensors",
-    },
-    "marg500_step200": {
-        "label": "ORLI v1 · Marg500 Step 200 (98.74% F1)",
-        "path": DEFAULT_RUNS_DIR / "20261213_orli_hebrew_mps_marg500" / "checkpoints" / "best.safetensors",
-    },
-    "cont1000_best": {
-        "label": "ORLI v1 · Step 2300 Best (98.68% F1)",
-        "path": DEFAULT_RUNS_DIR / "20261213_orli_hebrew_mps_cont1000" / "checkpoints" / "best.safetensors",
-    },
-    "cont1000_2500": {
-        "label": "ORLI v1 · Step 2500 Final (τ=1.000)",
-        "path": DEFAULT_RUNS_DIR / "20261213_orli_hebrew_mps_cont1000" / "checkpoints" / "latest.safetensors",
     },
     "orli_base": {
         "label": "ORLI Base (Pretrained)",

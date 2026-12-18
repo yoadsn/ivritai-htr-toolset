@@ -26,6 +26,7 @@ hebrew-fonts.zip
 ink_sep/in_the_wild/
 ink_sep/runs/
 inksep/gcp-train/runspecs/
+orli/gcp-train/runspecs/
 ink_sep/feedback/
 ink_sep/textures/photos_public_domain/**/*.jpg
 ink_sep/textures/photos_public_domain/**/*.jpeg

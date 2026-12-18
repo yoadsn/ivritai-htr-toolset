@@ -24,7 +24,36 @@ from orli_ft.model import (
 
 
 class TestOrliSynthBaselines(unittest.TestCase):
+    def test_english_vocabulary_has_400_unique_words(self):
+        import re
+        from document_synth.synth import LATIN_WORDS, _BASE_LATIN_WORDS
+
+        self.assertEqual(len(LATIN_WORDS), 400)
+        self.assertEqual(len(set(LATIN_WORDS)), 400)
+        self.assertTrue(set(_BASE_LATIN_WORDS).issubset(LATIN_WORDS))
+        self.assertTrue(all(re.fullmatch(r"[a-z]+", w) for w in LATIN_WORDS))
+
+    def test_hebrew_vocabulary_has_2000_unique_words(self):
+        import re
+        from document_synth.synth import HEBREW_WORDS, _BASE_HEBREW_WORDS
+
+        self.assertEqual(len(HEBREW_WORDS), 2000)
+        self.assertEqual(len(set(HEBREW_WORDS)), 2000)
+        self.assertTrue(set(_BASE_HEBREW_WORDS).issubset(HEBREW_WORDS))
+        self.assertTrue(all(re.fullmatch(r"[\u05d0-\u05ea]+", w) for w in HEBREW_WORDS))
+
     def setUp(self) -> None:
+        # These regression fixtures describe specific historical seeded pages.
+        # Keep their vocabulary fixed even as the training word pool grows.
+        if self._testMethodName in {
+            "test_seed_103_bottom_right_line_not_split_by_keep_mask_graze",
+            "test_seed_91425_continuous_lines_across_center_fold_stay_unsplit",
+            "test_heb_printed_scan_bottom_line_not_fragmented",
+            "test_layout_continuations_are_separate_ink_backed_targets",
+        }:
+            from unittest.mock import patch
+            from document_synth.synth import _BASE_HEBREW_WORDS
+            self.enterContext(patch("document_synth.synth.HEBREW_WORDS", _BASE_HEBREW_WORDS))
         from document_synth.synth import DATA_DIR, HEBREW_ZIP
         from ink_sep.math_render import MATH_FONT_DIR
         from ink_sep.synth import EXOTIC_FONT_DIR
@@ -63,6 +92,9 @@ class TestOrliSynthBaselines(unittest.TestCase):
         bls = res["baselines_px"]
         self.assertGreaterEqual(len(bls), 10)
         mid_x = res["raster"].width * 0.5
+        # Seed 103 has a twin-wire binding. No line may bridge its two pages.
+        for line in bls:
+            self.assertTrue(max(x for x, _ in line) < mid_x or min(x for x, _ in line) > mid_x)
         # On an RTL two-page spread, right-page lines must appear before left-page lines
         sides = [("R" if (sum(p[0] for p in bl) / len(bl)) >= mid_x else "L") for bl in bls]
         if "R" in sides and "L" in sides:
@@ -123,6 +155,18 @@ class TestOrliSynthBaselines(unittest.TestCase):
         for bl in bls:
             self.assertGreater(bl[-1][0] - bl[0][0], 320.0)
 
+    def test_edge_clutter_cannot_put_a_binding_through_text(self):
+        import numpy as np
+        from document_synth.synth import _apply_binder_and_stacked_edges
+
+        # Seed 3 used to draw a second, unlabelled spiral down the middle.
+        alpha = np.zeros((160, 320), dtype=np.float32)
+        paper = np.ones((*alpha.shape, 3), dtype=np.float32)
+        page, _, _ = _apply_binder_and_stacked_edges(
+            np.random.default_rng(3), paper, alpha, alpha.copy()
+        )
+        self.assertTrue((page[50:110, 140:180] > 0.95).all())
+
     def test_seed_91425_continuous_lines_across_center_fold_stay_unsplit(self) -> None:
         cfg = SynthConfig(
             seed=91425,
@@ -180,6 +224,61 @@ class TestOrliSynthBaselines(unittest.TestCase):
         self.assertIn("casia", other_srcs)
         self.assertIn("exotic:", other_srcs)
         self.assertIn("math_", other_srcs)
+
+    def test_layout_continuations_are_separate_ink_backed_targets(self):
+        from orli_ft.data import build_layout_val_samples
+
+        samples = build_layout_val_samples(image_size=(640, 480))
+        for sample in samples:
+            lines = torch.tensor(sample["baselines_px"])
+            self.assertGreaterEqual(len(lines), 2)
+            self.assertEqual(len(lines), len(sample["tokens"]) - 2)
+            self.assertTrue(torch.all(lines[:, :, 1].mean(1).diff() > 0))
+        for sample in samples[:2]:
+            # Last four rows follow the long/short pair. Check both RTL and LTR.
+            lines = torch.tensor(sample["baselines_norm"])
+            pair = lines[-6:-4]
+            x = pair[:, :, 0]
+            widths = x.amax(1) - x.amin(1)
+            self.assertLess(widths[1], widths[0] * 0.75)
+            edges = x.amax(1) if sample["reading_direction"] == "rtl" else x.amin(1)
+            self.assertLess(abs(edges.diff().item()), 0.04)
+            mask = sample["ink_alpha"][0]
+            h, w = mask.shape
+            for line in pair:
+                y = round(float(line[:, 1].mean()) * h)
+                left, right = round(float(line[:, 0].min()) * w), round(float(line[:, 0].max()) * w)
+                self.assertGreater(float(mask[y-6:y+2, left:right].max()), 0.2)
+
+    def test_list_marker_gap_and_words_share_one_baseline(self):
+        import numpy as np
+        from orli_ft.data import _jitter_layout
+
+        for seed, domain, layout, prose, first in [
+            (9400, "hebrew_hand", "prose_list", 2, "(1)"),
+            (9408, "multiscript", "prose_list", 4, "-"),
+            (9411, "multiscript", "list", 0, "*"),
+        ]:
+            page = generate_full_page(SynthConfig(
+                seed=seed, domain=domain, layout=layout, composition="full_dense",
+                stroke_scale="medium", ruling="ruled", page_3d="off", curl="off",
+                texture_split="holdout", return_baselines=True,
+            ))
+            markers = page["resolved"]["list_markers"]
+            self.assertEqual(markers[0], first)
+            lines = _jitter_layout(page, np.random.default_rng(seed))
+            self.assertEqual(len(lines), prose + len(markers))
+            mask = page["alpha_gt"]
+            h, w = mask.shape
+            self.assertEqual(page["raster"].size, (w, h))
+            for line in lines[prose:]:
+                xy = np.asarray(line) * [w, h]
+                rtl = page["reading_direction"] == "rtl"
+                x, y = np.rint(xy[xy[:, 0].argmax() if rtl else xy[:, 0].argmin()]).astype(int)
+                strip = mask[y-20:y+6, x-90:x+3][:, ::-1] if rtl else mask[y-20:y+6, x-2:x+91]
+                self.assertGreater(strip[:, :20].max(), 0.15)
+                self.assertGreater(strip[:, 50:].max(), 0.15)
+                self.assertTrue((strip[:, 25:50].max(axis=0) < 0.1).any())
 
     def test_marginalia_generation_and_val_suite(self) -> None:
         from orli_ft.data import build_orli_marginalia_val_samples
@@ -388,6 +487,172 @@ class TestOrliModelAndTrainingStep(unittest.TestCase):
             reloaded = OrliModel.from_pretrained(saved, device="cpu")
             self.assertTrue(reloaded.enable_ink_mask)
             self.assertIn("ink_mask_head", reloaded.nn)
+
+    def test_rlum9ch_warm_start_parity_and_deep_freeze_backward(self) -> None:
+        from orli_ft.model import OrliConfig, RlumStem
+        from orli_ft.train import build_optimizer
+
+        torch.manual_seed(17)
+        base_cfg = OrliConfig(model_variant="tiny", image_size=(320, 256), enable_ink_mask=False, encoder_input_mode="rgb")
+        base_model = OrliModel(base_cfg, pretrained_backbone=False).eval()
+        x = torch.randn(1, 3, 320, 256)
+        with torch.no_grad():
+            base_mem = base_model.forward_encoder_embeddings(x)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = base_model.save_pretrained(tmp, filename="base.safetensors")
+            v4 = OrliModel.from_pretrained(
+                ckpt,
+                image_size=(320, 256),
+                enable_ink_mask=True,
+                encoder_input_mode="rlum9ch",
+                device="cpu",
+            ).eval()
+            self.assertEqual(v4.encoder_input_mode, "rlum9ch")
+            self.assertIsInstance(v4.nn["encoder"].stem_0, RlumStem)
+            self.assertEqual(v4.stem_extra_weight_norm(), 0.0)
+
+            # Exact Step-0 identity: encoder embeddings match 3-ch base bit-for-bit within float tolerance
+            with torch.no_grad():
+                v4_mem, v4_mask = v4.forward_encoder_and_mask(x, compute_mask=True)
+            self.assertIsNotNone(v4_mask)
+            self.assertEqual(tuple(v4_mask.shape), (1, 1, 160, 128))
+            self.assertLess(float((v4_mem - base_mem).abs().max().item()), 1e-5)
+
+            # Deep freeze: stem + stages_0 trainable with separate LRs; stages_1..3 frozen
+            v4.set_gradient_checkpointing(True)
+            opt = build_optimizer(
+                v4,
+                base_lr=3e-5,
+                weight_decay=1e-4,
+                freeze_encoder=True,
+                encoder_freeze_mode="deep",
+                encoder_lr_mult=0.25,
+                stem_extra_lr_mult=3.0,
+                reg_lr_mult=2.5,
+                mask_lr_mult=10.0,
+            )
+            group_lrs = {g["name"]: g["lr_mult"] for g in opt.param_groups}
+            self.assertAlmostEqual(group_lrs["stem_extra_decay"], 3.0)
+            self.assertAlmostEqual(group_lrs["encoder_decay"], 0.25)
+            self.assertAlmostEqual(group_lrs["ink_mask_head_decay"], 10.0)
+
+            for stage_name in ("stages_1", "stages_2", "stages_3"):
+                for p in getattr(v4.nn["encoder"], stage_name).parameters():
+                    self.assertFalse(p.requires_grad)
+
+            # Backward pass with detach_mask_neck=True populates finite non-zero grads on extra_conv + stages_0
+            v4.train(True)
+            for stage_name in ("stages_1", "stages_2", "stages_3"):
+                self.assertFalse(getattr(v4.nn["encoder"], stage_name).training)
+            self.assertTrue(v4.nn["encoder"].stages_0.training)
+
+            targets = encode_baselines_to_targets([[[0.1, 0.3], [0.9, 0.3]], [[0.1, 0.6], [0.9, 0.6]]])
+            batch = collate_orli_batch([{
+                "image": x[0],
+                "tokens": targets["tokens"],
+                "curves": targets["curves"],
+                "polylines": targets["polylines"],
+                "ink_alpha": torch.zeros(1, 160, 128),
+            }])
+            opt.zero_grad(set_to_none=True)
+            losses = compute_orli_loss(v4, batch, mask_loss_weight=0.5, detach_mask_neck=True)
+            losses["loss"].backward()
+
+            extra_grad = v4.nn["encoder"].stem_0.extra_conv.weight.grad
+            rgb_grad = v4.nn["encoder"].stem_0.rgb_conv.weight.grad
+            self.assertIsNotNone(extra_grad)
+            self.assertIsNotNone(rgb_grad)
+            self.assertTrue(torch.isfinite(extra_grad).all().item())
+            self.assertGreater(float(extra_grad.norm().item()), 0.0)
+            for stage_name in ("stages_1", "stages_2", "stages_3"):
+                for p in getattr(v4.nn["encoder"], stage_name).parameters():
+                    self.assertIsNone(p.grad)
+
+            opt.step()
+            self.assertGreater(v4.stem_extra_weight_norm() or 0.0, 0.0)
+
+            # Save & reload auto-detects rlum9ch cleanly without passing encoder_input_mode
+            saved_v4 = v4.save_pretrained(tmp, filename="v4.safetensors")
+            reloaded = OrliModel.from_pretrained(saved_v4, device="cpu").eval()
+            self.assertEqual(reloaded.encoder_input_mode, "rlum9ch")
+            self.assertIsInstance(reloaded.nn["encoder"].stem_0, RlumStem)
+            with torch.no_grad():
+                m1 = v4.eval().forward_encoder_embeddings(x)
+                m2 = reloaded.forward_encoder_embeddings(x)
+            self.assertLess(float((m1 - m2).abs().max().item()), 1e-5)
+
+    def test_v41_rlum_ms_mask_stem_halo_loss_and_augmentations(self) -> None:
+        import numpy as np
+        from orli_ft.data import _apply_corner_shadow, sample_orli_synth_config
+        from orli_ft.model import OrliConfig, compute_ink_mask_loss
+
+        torch.manual_seed(23)
+        x = torch.randn(1, 3, 320, 256)
+        legacy_cfg = OrliConfig(
+            model_variant="tiny",
+            image_size=(320, 256),
+            enable_ink_mask=True,
+            encoder_input_mode="rlum9ch",
+            mask_stem_mode="legacy",
+        )
+        legacy_model = OrliModel(legacy_cfg, pretrained_backbone=False).eval()
+        with torch.no_grad():
+            legacy_mem = legacy_model.forward_encoder_embeddings(x)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_ckpt = legacy_model.save_pretrained(tmp, filename="v4_legacy.safetensors")
+            # 1. Upgrade legacy 32-ch mask checkpoint -> v4.1 rlum_ms 12->48 ch stem cleanly
+            v41 = OrliModel.from_pretrained(
+                legacy_ckpt,
+                image_size=(320, 256),
+                enable_ink_mask=True,
+                encoder_input_mode="rlum9ch",
+                mask_stem_mode="rlum_ms",
+                device="cpu",
+            ).eval()
+            self.assertEqual(v41.config.mask_stem_mode, "rlum_ms")
+            self.assertEqual(v41.nn["ink_mask_head"].detail_stem.in_channels, 12)
+            self.assertEqual(v41.nn["ink_mask_head"].detail_stem.out_channels, 48)
+            with torch.no_grad():
+                v41_mem, v41_mask = v41.forward_encoder_and_mask(x, compute_mask=True)
+            self.assertLess(float((v41_mem - legacy_mem).abs().max().item()), 1e-5)
+            self.assertEqual(tuple(v41_mask.shape), (1, 1, 160, 128))
+
+            # 2. Save & reload auto-detects rlum_ms without passing mask_stem_mode
+            v41_ckpt = v41.save_pretrained(tmp, filename="v41.safetensors")
+            reloaded = OrliModel.from_pretrained(v41_ckpt, device="cpu").eval()
+            self.assertEqual(reloaded.config.mask_stem_mode, "rlum_ms")
+            self.assertEqual(reloaded.nn["ink_mask_head"].detail_stem.in_channels, 12)
+
+        # 3. Halo-protected distractor mask loss: distractor pixels inside 3x3 halo of ink do not spike hard-neg
+        logits = torch.zeros(1, 1, 32, 32, requires_grad=True)
+        alpha = torch.zeros(1, 1, 32, 32)
+        alpha[:, :, 15:17, 10:22] = 0.25  # faint stroke
+        dist_adjacent = torch.zeros(1, 1, 32, 32)
+        dist_adjacent[:, :, 14:18, 10:22] = 1.0  # directly touching faint stroke -> protected by 3x3 halo
+        dist_far = torch.zeros(1, 1, 32, 32)
+        dist_far[:, :, 2:6, 2:28] = 1.0  # far away bleed/ruling -> strongly penalized
+        ml_adj = compute_ink_mask_loss(logits, alpha, distractor_mask=dist_adjacent)
+        ml_far = compute_ink_mask_loss(logits, alpha, distractor_mask=dist_far)
+        self.assertTrue(torch.isfinite(ml_far["mask_loss"]).item())
+        self.assertGreater(float(ml_far["mask_hard_neg"].item()), float(ml_adj["mask_hard_neg"].item()))
+        ml_far["mask_loss"].backward()
+        self.assertTrue(torch.isfinite(logits.grad).all().item())
+
+        # 4. Data rebalance & corner shadow augmentation
+        rng = np.random.default_rng(77)
+        for _ in range(12):
+            cfg = sample_orli_synth_config(rng, pure_neg_ratio=0.0, faint_ink_ratio=1.0)
+            if cfg.domain != "digital_notes" and cfg.composition != "digital_screen":
+                self.assertIn(cfg.pen, ("faint_pencil", "graphite"))
+                self.assertIn(cfg.bleed, ("off", "light"))
+        bright = Image.fromarray(np.full((64, 64, 3), 220, dtype=np.uint8), mode="RGB")
+        shadowed = _apply_corner_shadow(bright, np.random.default_rng(19))
+        self.assertEqual(shadowed.size, bright.size)
+        arr_s = np.asarray(shadowed, dtype=np.float32)
+        self.assertLess(float(arr_s.min()), 160.0)
+        self.assertGreater(float(arr_s.max()), 180.0)
 
 
 class TestOrliPipelinePackageAndServer(unittest.TestCase):

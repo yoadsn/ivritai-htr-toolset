@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 import torch
 import torch.nn.functional as F
 from torch.utils.data import IterableDataset
@@ -117,6 +117,8 @@ def collate_orli_batch(batch: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
     }
     if all("ink_alpha" in item and item["ink_alpha"] is not None for item in batch):
         out["ink_alpha"] = torch.stack([item["ink_alpha"] for item in batch], dim=0)
+    if all("distractor_mask" in item and item["distractor_mask"] is not None for item in batch):
+        out["distractor_mask"] = torch.stack([item["distractor_mask"] for item in batch], dim=0)
     return out
 
 
@@ -127,6 +129,8 @@ def sample_orli_synth_config(
     pure_neg_ratio: float = 0.02,
     marginalia_ratio: float = 0.12,
     heavy_bleed_ratio: float = 0.30,
+    layout_ratio: float = 0.0,
+    faint_ink_ratio: float = 0.0,
     texture_split: str = "train",
     exotic_split: str = "train",
 ) -> SynthConfig:
@@ -169,6 +173,7 @@ def sample_orli_synth_config(
     # Keep 2D curl & 3D page diversity rich without overly extreme 90deg flips too often
     page_3d = "auto"
     curl = "auto"
+    pen = "auto"
     if domain == "pure_negative":
         composition = str(rng.choice(["page_on_surround", "full_dense"], p=[0.7, 0.3]))
         marginalia = "off"
@@ -178,7 +183,27 @@ def sample_orli_synth_config(
         is_dig = (domain == "digital_notes") or (composition == "digital_screen")
         bleed = "heavy" if ((not is_dig) and heavy_bleed_ratio > 0.0 and float(rng.random()) < heavy_bleed_ratio) else "auto"
 
+    layout = "off"
+    ruling = "auto"
+    if layout_ratio and domain in ("hebrew_hand", "hebrew_all", "multiscript", "exotic_scripts") and rng.random() < layout_ratio:
+        layout = str(rng.choice(["alternating", "a4", "a5", "note", "list", "prose_list"],
+                                p=[0.32, 0.20, 0.12, 0.06, 0.15, 0.15]))
+        composition = str(rng.choice(["full_dense", "page_on_surround"]))
+        marginalia = "off"
+        stroke_scale = "fine" if layout == "alternating" else "medium"
+        ruling = str(rng.choice(["ruled", "blank", "grid"], p=[0.6, 0.3, 0.1]))
+
+    # Explicitly preserve faint-pencil / graphite coverage across spreads and layouts so heavy bleed
+    # training does not teach a luminance shortcut that suppresses real low-contrast handwriting.
+    is_dig_final = (domain == "digital_notes") or (composition == "digital_screen")
+    if faint_ink_ratio > 0.0 and domain != "pure_negative" and (not is_dig_final) and float(rng.random()) < faint_ink_ratio:
+        pen = str(rng.choice(["faint_pencil", "graphite"], p=[0.65, 0.35]))
+        bleed = "off" if float(rng.random()) < 0.70 else "light"
+
     return SynthConfig(
+        layout=layout,
+        ruling=ruling,
+        pen=pen,
         seed=seed,
         size=512,
         domain=domain,
@@ -194,6 +219,68 @@ def sample_orli_synth_config(
     )
 
 
+def _jitter_layout(page, rng):
+    """Shift by a few source pixels without clipping any edge labels."""
+    image = page["raster"]
+    w, h = image.size
+    dx, dy = map(int, rng.integers(0, 6, size=2))
+    shifted = np.pad(np.asarray(image), ((dy, 5 - dy), (dx, 5 - dx), (0, 0)), mode="edge")
+    image = Image.fromarray(shifted)
+    if rng.random() < 0.5:
+        image = image.filter(ImageFilter.GaussianBlur(float(rng.uniform(0.35, 0.85))))
+    page["raster"] = image
+    if page.get("alpha_gt") is not None:
+        page["alpha_gt"] = np.pad(page["alpha_gt"], ((dy, 5 - dy), (dx, 5 - dx)))
+    if page.get("distractor_gt") is not None:
+        page["distractor_gt"] = np.pad(page["distractor_gt"], ((dy, 5 - dy), (dx, 5 - dx)))
+    return [((np.asarray(line) * [w, h] + [dx, dy]) / [w + 5, h + 5]).tolist()
+            for line in page["baselines_norm"]]
+
+
+def _apply_corner_shadow(image: Image.Image, rng: np.random.Generator) -> Image.Image:
+    """Apply a realistic smooth cast-shadow / curved-gutter darkening field to RGB only.
+
+    Models deep localized lighting drops (like curved notebook corners or hand/phone cast shadows)
+    where paper + ink brightness drops by 45-72% while foreground ink GT remains 100% foreground.
+    """
+    arr = np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0
+    h, w = arr.shape[:2]
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    yn = yy / max(1.0, float(h - 1))
+    xn = xx / max(1.0, float(w - 1))
+
+    mode = str(rng.choice(["corner", "gutter", "diagonal"], p=[0.45, 0.35, 0.20]))
+    min_gain = float(rng.uniform(0.28, 0.58))
+    if mode == "corner":
+        cx = 0.0 if rng.random() < 0.5 else 1.0
+        cy = 0.0 if rng.random() < 0.5 else 1.0
+        sx = float(rng.uniform(0.22, 0.55))
+        sy = float(rng.uniform(0.18, 0.50))
+        d2 = ((xn - cx) / sx) ** 2 + ((yn - cy) / sy) ** 2
+        shadow = np.exp(-0.5 * d2)
+    elif mode == "gutter":
+        # Left, right, top, or bottom curved gutter shadow
+        side = str(rng.choice(["left", "right", "top", "bottom"], p=[0.40, 0.25, 0.25, 0.10]))
+        span = float(rng.uniform(0.14, 0.38))
+        coord = {"left": xn, "right": 1.0 - xn, "top": yn, "bottom": 1.0 - yn}[side]
+        shadow = np.exp(-((coord / span) ** 1.8))
+    else:
+        angle = float(rng.uniform(0.0, 2.0 * np.pi))
+        proj = (xn - 0.5) * np.cos(angle) + (yn - 0.5) * np.sin(angle)
+        center = float(rng.uniform(-0.25, 0.25))
+        sharpness = float(rng.uniform(3.0, 7.5))
+        shadow = 1.0 / (1.0 + np.exp(-sharpness * (proj - center)))
+
+    # Subtle ambient color cast in shadow (slightly cool/warm depending on lighting)
+    tint = np.array(
+        [float(rng.uniform(0.95, 1.03)), float(rng.uniform(0.97, 1.02)), float(rng.uniform(0.96, 1.05))],
+        dtype=np.float32,
+    )
+    gain = 1.0 - (1.0 - min_gain) * shadow[:, :, None] * tint[None, None, :]
+    out = np.clip(arr * gain, 0.0, 1.0)
+    return Image.fromarray(np.round(out * 255.0).astype(np.uint8), mode="RGB")
+
+
 class OrliSynthDataset(IterableDataset):
     """Infinite streaming full-page synthetic dataset with exact reading-order baselines."""
 
@@ -205,6 +292,9 @@ class OrliSynthDataset(IterableDataset):
         pure_neg_ratio: float = 0.02,
         marginalia_ratio: float = 0.12,
         heavy_bleed_ratio: float = 0.30,
+        layout_ratio: float = 0.0,
+        faint_ink_ratio: float = 0.0,
+        shadow_aug_ratio: float = 0.0,
         return_ink_mask: bool = False,
         base_seed: int = 202601,
         num_points: int = DEFAULT_NUM_BASELINE_POINTS,
@@ -217,6 +307,9 @@ class OrliSynthDataset(IterableDataset):
         self.pure_neg_ratio = float(pure_neg_ratio)
         self.marginalia_ratio = float(marginalia_ratio)
         self.heavy_bleed_ratio = float(heavy_bleed_ratio)
+        self.layout_ratio = layout_ratio
+        self.faint_ink_ratio = float(faint_ink_ratio)
+        self.shadow_aug_ratio = float(shadow_aug_ratio)
         self.return_ink_mask = bool(return_ink_mask)
         self.base_seed = int(base_seed)
         self.num_points = int(num_points)
@@ -233,12 +326,19 @@ class OrliSynthDataset(IterableDataset):
                 pure_neg_ratio=self.pure_neg_ratio,
                 marginalia_ratio=self.marginalia_ratio,
                 heavy_bleed_ratio=self.heavy_bleed_ratio,
+                layout_ratio=self.layout_ratio,
+                faint_ink_ratio=self.faint_ink_ratio,
             )
             page = generate_full_page(cfg)
             bls_norm = page.get("baselines_norm", [])
             # Skip accidental empty non-negative pages (e.g. extreme occlusion)
             if cfg.domain != "pure_negative" and len(bls_norm) == 0:
                 continue
+            if cfg.layout != "off" and rng.random() < 0.5:
+                bls_norm = _jitter_layout(page, rng)
+            is_dig = (cfg.domain == "digital_notes") or (cfg.composition == "digital_screen")
+            if self.shadow_aug_ratio > 0.0 and (not is_dig) and float(rng.random()) < self.shadow_aug_ratio:
+                page["raster"] = _apply_corner_shadow(page["raster"], rng)
             img_t = preprocess_image(page["raster"], self.image_size, dtype=torch.float32)
             targets = encode_baselines_to_targets(
                 bls_norm, num_points=self.num_points, max_lines=self.max_lines
@@ -255,6 +355,11 @@ class OrliSynthDataset(IterableDataset):
                     item["ink_alpha"] = preprocess_alpha_mask(alpha_gt, self.mask_size)
                 else:
                     item["ink_alpha"] = torch.zeros((1, self.mask_size[0], self.mask_size[1]), dtype=torch.float32)
+                dist_gt = page.get("distractor_gt")
+                if dist_gt is not None:
+                    item["distractor_mask"] = preprocess_alpha_mask(dist_gt, self.mask_size)
+                else:
+                    item["distractor_mask"] = torch.zeros((1, self.mask_size[0], self.mask_size[1]), dtype=torch.float32)
             yield item
 
 
@@ -441,6 +546,30 @@ def _build_val_samples_from_specs(
     return samples
 
 
+def build_layout_val_samples(image_size=(1920, 1440), num_points=DEFAULT_NUM_BASELINE_POINTS):
+    specs = [
+        dict(id=f"layout_{layout}_{seed}", label=f"{domain} · {layout}", group="layout",
+             cfg=dict(seed=seed, domain=domain, layout=layout, composition="full_dense",
+                      stroke_scale="fine" if layout == "alternating" else "medium",
+                      ruling="ruled", page_3d="off", curl="off", texture_split="holdout",
+                      return_baselines=True))
+        for seed, domain, layout in [
+            (9311, "hebrew_hand", "alternating"), (9312, "multiscript", "alternating"),
+            (9313, "hebrew_hand", "a4"), (9314, "multiscript", "a5"),
+            (9315, "hebrew_hand", "note"),
+            (9400, "hebrew_hand", "prose_list"), (9408, "multiscript", "prose_list"),
+            (9411, "multiscript", "list"), (9403, "hebrew_hand", "list"),
+        ]
+    ]
+    specs.append(dict(
+        id="layout_notebook_photo", label="Ruled notebook · fine pen, angled page", group="layout",
+        cfg=dict(seed=9523, domain="hebrew_hand", layout="alternating", composition="page_on_surround",
+                 stroke_scale="fine", pen="ballpoint", ruling="ruled_hard", page_3d="flat_tilted",
+                 curl="mild", texture_split="holdout", return_baselines=True),
+    ))
+    return _build_val_samples_from_specs(specs, image_size, num_points)
+
+
 def build_orli_val_samples(
     image_size: tuple[int, int] = (1920, 1440),
     num_points: int = DEFAULT_NUM_BASELINE_POINTS,
@@ -465,9 +594,14 @@ def build_orli_bleed_val_samples(
     return _build_val_samples_from_specs(VAL_ORLI_BLEED_SPECS, image_size=image_size, num_points=num_points)
 
 
-def build_real_orli_probes() -> list[dict[str, Any]]:
+def build_real_orli_probes(extra_photo: Path | None = None) -> list[dict[str, Any]]:
     probes: list[dict[str, Any]] = []
-    for p in REAL_ORLI_PROBES:
+    specs = list(REAL_ORLI_PROBES)
+    if extra_photo is not None:
+        if not extra_photo.is_file():
+            raise FileNotFoundError(extra_photo)
+        specs.append(dict(id="real_layout", label="Layout · original photo", path=extra_photo))
+    for p in specs:
         fp = Path(p["path"])
         if not fp.is_file():
             continue

@@ -36,6 +36,37 @@ Python 3.11 runtime requirements and does not use the root environment.
 
 ### AMD ROCm / NVIDIA CUDA (larger finetune, full or encoder-unfrozen)
 
+For the layout adaptation run on a **fresh ROCm checkout**, install the local
+assets listed in `ARTIFACTS.md`, including `dist/orli-v2-cutout`. From the root:
+
+```bash
+bash scripts/setup_rocm.sh rocm7.2  # substitute the host's supported PyTorch channel
+bash scripts/train_orli_rocm.sh
+```
+
+The shared `.venv` supports both InkSep and ORLI. Use `.venv/bin/python`
+directly on this machine to preserve the HIP wheels. The launcher verifies
+the artifact, then jointly tunes the line decoder and mask head for 1,000
+steps with a frozen encoder. Override options at the end of the command.
+`--layout-ratio 0.35` selects 35% of eligible font pages for alternating
+blocks, A4 cells, A5 partial pages, square notes and lists. Standalone lists
+and prose followed by lists each get 15% of the layout draws. Each marker
+and its text share a baseline. Half the layout samples also get small
+position shifts with optional blur. The generic trainer defaults to zero.
+When enabled, ten extra pages get a separate `layout`
+metric in `metrics.jsonl`; improvements over step zero save
+`checkpoints/best_layout.safetensors`. Check the legacy scores and inspect
+the short continuations in `snapshots/` before selecting a checkpoint.
+`--layout-probe PATH` adds a local original photo to evaluation snapshots
+(including a copy of the image); it is never used as training data.
+
+On Windows with an existing HIP `.venv`, use `scripts\train_orli_rocm.cmd`
+from the checkout root. The Snapir checkout is `C:\ml\ivritai-htr-toolset`;
+the previous InkSep runs remain in `C:\ml\ink-sep`. Monitor the new runs
+via `orli_ft\runs\<name>\status.json` and `metrics.jsonl`.
+
+For a generic training run:
+
 ```bash
 python -m orli_ft.train \
   --run-name orli_hebrew_gpu_v1 \

@@ -806,11 +806,13 @@ def _arch_stage1_model() -> InkRegionDetector:
 
 
 def describe_orli_architecture(input_h: int = 1920, input_w: int = 1440) -> dict:
-    """Return an interactive graph spec for ORLI v2 + Added Cutout Detection Head (variant='tiny').
+    """Return an interactive graph spec for ORLI v4 (Base ORLI + Added R_lum Front-End + Cutout Head).
 
-    Includes both the base ORLI baseline/reading-order modules (148.59M params) and the
-    added single-pass cutout detection modules (+633K params: LocalLogContrastStem +
-    InkMaskFPNHead + CC-Aware Viterbi Seam Carver) clearly flagged with ``added_cutout=True``.
+    Includes the untouched base ORLI modules (148.59M params) plus both sets of additions
+    clearly flagged with ``added_cutout=True``:
+      1. v4 shadow-flattening front-end: OrliEncoderInputPrep + split RlumStem (+9.2K params)
+      2. Single-pass cutout detection head: LocalLogContrastStem + InkMaskFPNHead (+633K params)
+         + CC-Aware Viterbi Seam Carver
     """
     h = max(256, min(2048, (int(input_h) // 32) * 32))
     w = max(256, min(2048, (int(input_w) // 32) * 32))
@@ -826,18 +828,23 @@ def describe_orli_architecture(input_h: int = 1920, input_w: int = 1440) -> dict
     mem_tokens = m0_h * m0_w + m1_h * m1_w + m2_h * m2_w
 
     base_params = 148_585_817
+    rlum_extra_params = 9_216
     cutout_stem_params = 11_936
     cutout_fpn_params = 621_345
     try:
-        from orli_ft.model import InkMaskFPNHead
+        import torch.nn as _nn
+        from orli_ft.model import InkMaskFPNHead, RlumStem
 
+        _s = RlumStem(_nn.Conv2d(3, 96, kernel_size=4, stride=4), extra_channels=6)
+        rlum_extra_params = sum(p.numel() for p in _s.extra_conv.parameters())
         _m = InkMaskFPNHead(neck_dim=256, num_neck_levels=3, stage0_dim=96)
         cutout_stem_params = sum(p.numel() for p in _m.detail_stem.parameters())
         cutout_fpn_params = sum(p.numel() for p in _m.parameters()) - cutout_stem_params
     except Exception:
         pass
     cutout_total_params = cutout_stem_params + cutout_fpn_params
-    total_params = base_params + cutout_total_params
+    added_total_params = rlum_extra_params + cutout_total_params
+    total_params = base_params + added_total_params
 
     def pct(n: int) -> float:
         return round(100.0 * n / total_params, 2)
@@ -855,29 +862,52 @@ def describe_orli_architecture(input_h: int = 1920, input_w: int = 1440) -> dict
             "params": 0,
             "role": "Resizes any page photo or scan to ORLI's fixed encoder resolution and applies ImageNet normalization.",
             "ops": [
-                f"torchvision v2.Resize([{h}, {w}]) (direct H×W resize; no padding)",
-                "ToImage + ToDtype(bfloat16, scale=True)",
+                f"PIL / torchvision Resize([{h}, {w}]) (direct H×W resize; no padding)",
+                "Scale to [0, 1] float32 / bfloat16",
                 "Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])",
             ],
             "why": "Fixed spatial dimensions keep the hybrid neck's 2D sin-cos positional embeddings and encoder KV-cache sequence length constant across arbitrary page sizes; baseline coordinates are predicted in normalized [0, 1] space and rescaled back to (W_orig, H_orig) at output.",
         },
         {
+            "id": "orli_rlum_prep",
+            "name": "OrliEncoderInputPrep + Split RlumStem (+ADDED in v4)",
+            "short": "9-ch R_lum Prep + Stem",
+            "kind": "Added · v4",
+            "added_cutout": True,
+            "added_badge": "+ ADDED · v4",
+            "added_banner": "+ ADDED ON TOP OF BASE ORLI (v4) · Shadow-flattening encoder front-end with exact Step-0 warm-start parity from 3-ch orli_base",
+            "stage": "input",
+            "scale": "1/1 → 1/4",
+            "in_shape": f"[B, 3, {h}, {w}]",
+            "out_shape": f"9-ch → [B, 96, {h4}, {w4}]",
+            "params": rlum_extra_params,
+            "role": "ADDED ON TOP OF BASE ORLI (v4): Computes InkSep-style 9-channel [norm_RGB, ΔI, centered R_lum] cues BEFORE ConvNeXtV2 and feeds them through a split patchify stem (pretrained rgb_conv + zero-initialized extra_conv) so both baselines and ink masks see ink inside dark curved gutter/cast shadows.",
+            "ops": [
+                "Recover RGB ∈ [0, 1] in FP32 from ImageNet-normalized input (zero caller API change)",
+                "ΔI = log(G₁₈(RGB)+1e−3) − log(RGB+1e−3) clamped [-2.5, 4.0] (blurred at 1/2 res σ=9, reflect-padded)",
+                "R_lum = ((RGB / (G₈₀(L)+0.04)).clamp(0, 1.5) − 1.0) / 0.25 (blurred at 1/4 res σ=20, reflect-padded)",
+                "Split RlumStem: pretrained rgb_conv(3→96, 4×4 s=4) + zero-init extra_conv(6→96, 4×4 s=4, +9,216 params)",
+                "v4 training regime: extra_conv gets 3.0× LR, rgb_conv + Stage 0 get 0.25× LR, Stages 1–3 stay frozen",
+            ],
+            "why": "On raw RGB, dark curved spine shadows (like 0_p1.jpg top-left) blinded both the ink mask and fine-tuned baselines. Splitting the stem gives bit-for-bit Step-0 identity with orli_base while letting AdamW assign independent LR/moments to the new R_lum/ΔI channels without catastrophic forgetting.",
+        },
+        {
             "id": "orli_enc_stem",
-            "name": "ConvNeXtV2-Tiny Stem + Stages 0–1 (1/4 → 1/8)",
+            "name": "ConvNeXtV2-Tiny Stages 0–1 (1/4 → 1/8)",
             "short": "ConvNeXtV2 S0–S1",
             "kind": "Encoder",
             "stage": "enc1",
             "scale": "1/8",
-            "in_shape": f"[B, 3, {h}, {w}]",
+            "in_shape": f"[B, 96, {h4}, {w4}]",
             "out_shape": f"[B, 192, {h8}, {w8}]",
             "params": 1_241_088,
-            "role": "High-resolution feature extractor preserving thin baseline ink strokes, ascenders/descenders, and tight inter-line gaps.",
+            "role": "High-resolution feature extractor preserving thin baseline ink strokes, ascenders/descenders, and tight inter-line gaps. In v4, Stage 0 adapts gently (0.25× LR) to merge R_lum cues while Stage 1 stays frozen.",
             "ops": [
-                f"Patchify Stem: Conv 4×4 s=4 (3→96) + LayerNorm2d → [B, 96, {h4}, {w4}]",
-                f"Stage 0: 3 × ConvNeXtV2Block(96, 7×7 dwconv, GRN) → [+ADDED 1/4 tap to InkMaskFPNHead]",
-                f"Downsample 2×2 s=2 (96→192) + Stage 1: 3 × ConvNeXtV2Block(192) → 1/8 tap to Neck",
+                f"Base rgb_conv + LayerNorm2d → [B, 96, {h4}, {w4}] (summed with v4 extra_conv in RlumStem)",
+                f"Stage 0: 3 × ConvNeXtV2Block(96, 7×7 dwconv, GRN) → [+ADDED 1/4 tap to InkMaskFPNHead · trainable in v4 deep-freeze]",
+                f"Downsample 2×2 s=2 (96→192) + Stage 1: 3 × ConvNeXtV2Block(192) → 1/8 tap to Neck [frozen in v4 deep-freeze]",
             ],
-            "why": "Base ORLI taps out_indices=(1, 2, 3) (strides 8, 16, 32). Enabling enable_ink_mask=True also exposes Stage 0 (idx=0, stride 4) at zero extra backbone cost and 100% identical ConvNeXtV2 state_dict keys.",
+            "why": "Base ORLI taps out_indices=(1, 2, 3) (strides 8, 16, 32). Exposing Stage 0 (stride 4) gives InkMaskFPNHead high-res backbone features AND provides direct pixel-level gradient supervision back into v4's RlumStem while keeping 99.1% of the pretrained encoder (Stages 1–3) locked.",
         },
         {
             "id": "orli_enc_s2",
@@ -1063,7 +1093,7 @@ def describe_orli_architecture(input_h: int = 1920, input_w: int = 1440) -> dict
             "short": "LocalLogContrast Stem",
             "kind": "Added · Cutout",
             "added_cutout": True,
-            "added_badge": "ADDED · CUTOUT",
+            "added_badge": "+ ADDED · CUTOUT",
             "stage": "cutout",
             "scale": "1/2",
             "in_shape": f"[B, 3, {h}, {w}]",
@@ -1083,7 +1113,7 @@ def describe_orli_architecture(input_h: int = 1920, input_w: int = 1440) -> dict
             "short": "InkMaskFPNHead (α_ink)",
             "kind": "Added · Cutout",
             "added_cutout": True,
-            "added_badge": "ADDED · CUTOUT",
+            "added_badge": "+ ADDED · CUTOUT",
             "stage": "cutout",
             "scale": "1/2",
             "in_shape": f"Neck(1/8..1/32) + S0(1/4) + Stem(1/2)",
@@ -1094,9 +1124,9 @@ def describe_orli_architecture(input_h: int = 1920, input_w: int = 1440) -> dict
                 f"Project & fuse OrliHybridNeck pyramid (1/8, 1/16, 1/32 · 256→96 ch) at [B, 96, {h8}, {w8}]",
                 f"Upsample 2× + concat Stage 0 tap (96→64 ch) + Residual 3×3 GN-GELU block → [B, 96, {h4}, {w4}]",
                 f"Upsample 2× + concat LocalLogContrast stem (32 ch) + 2× 3×3 refinement → Conv 1×1 → α_ink [B, 1, {h2}, {w2}]",
-                "Trainable with --train-mask-only (100% frozen ORLI baseline weights → zero baseline F1 regression)",
+                "v4 joint training uses --detach-mask-neck: detaches HybridNeck pyramid gradients while keeping Stage 0 attached to supervise RlumStem",
             ],
-            "why": "Replaces standalone InkSep Stage 1+2 in deployment using only +633K params (+0.42% of ORLI). Because it conditions on ORLI v2's HybridNeck, it inherits heavy bleed-through, ruled-line, and surround rejection trained on synth.py alpha_gt.",
+            "why": "Replaces standalone InkSep Stage 1+2 in deployment using only +633K params (+0.42% of ORLI). Detaching neck gradients during joint training prevents fresh mask-head noise from drifting baseline features while letting Stage 0 teach v4's R_lum stem.",
         },
         {
             "id": "orli_cutout_viterbi",
@@ -1104,7 +1134,7 @@ def describe_orli_architecture(input_h: int = 1920, input_w: int = 1440) -> dict
             "short": "CC-Viterbi Cutout Polygons",
             "kind": "Added · Cutout",
             "added_cutout": True,
-            "added_badge": "ADDED · CUTOUT",
+            "added_badge": "+ ADDED · CUTOUT",
             "stage": "cutout",
             "scale": "1/1",
             "in_shape": f"Baselines [N,16,2] + α_ink [{h2}×{w2}]",
@@ -1124,7 +1154,9 @@ def describe_orli_architecture(input_h: int = 1920, input_w: int = 1440) -> dict
         n["param_pct"] = pct(int(n["params"]))
 
     edges = [
-        {"from": "orli_input", "to": "orli_enc_stem", "kind": "main"},
+        # v4 Added R_lum + Delta_I encoder front-end (orange dashed)
+        {"from": "orli_input", "to": "orli_rlum_prep", "kind": "cutout"},
+        {"from": "orli_rlum_prep", "to": "orli_enc_stem", "kind": "cutout"},
         {"from": "orli_enc_stem", "to": "orli_enc_s2", "kind": "down"},
         {"from": "orli_enc_s2", "to": "orli_enc_s3", "kind": "down"},
         {"from": "orli_enc_stem", "to": "orli_neck_fpn", "kind": "skip"},
@@ -1150,13 +1182,18 @@ def describe_orli_architecture(input_h: int = 1920, input_w: int = 1440) -> dict
 
     return {
         "model_key": "orli",
-        "name": "ORLI v2 + Added Cutout Detection Head (Unified Single-Pass)",
-        "subtitle": f"Base ORLI ({base_params:,} params) + Added InkMaskFPNHead ({cutout_total_params:,} params · +{100.0 * cutout_total_params / base_params:.2f}%) + CC-Viterbi Polygons",
+        "name": "ORLI v4 · Added 9-ch R_lum Front-End + Cutout Detection Head",
+        "subtitle": (
+            f"Base ORLI ({base_params:,}) + v4 R_lum Stem (+{rlum_extra_params:,}) + "
+            f"Cutout FPN (+{cutout_total_params:,}) = +{added_total_params:,} (+{100.0 * added_total_params / base_params:.2f}%)"
+        ),
         "input_h": h,
         "input_w": w,
         "total_params": total_params,
         "base_params": base_params,
+        "added_rlum_params": rlum_extra_params,
         "added_cutout_params": cutout_total_params,
+        "added_total_params": added_total_params,
         "fp16_mb": round(total_params * 2 / (1024 * 1024), 1),
         "nodes": nodes,
         "edges": edges,
@@ -1762,6 +1799,7 @@ def build_orli_synth_preview(q: dict) -> dict:
     curl = q.get("curl", ["auto"])[0]
     ruling = q.get("ruling", ["auto"])[0]
     marginalia = q.get("marginalia", ["auto"])[0]
+    layout = q.get("layout", ["off"])[0]
     bleed = q.get("bleed", ["auto"])[0]
 
     cfg = SynthConfig(
@@ -1774,6 +1812,7 @@ def build_orli_synth_preview(q: dict) -> dict:
         ruling=ruling,
         bleed=bleed,
         marginalia=marginalia,
+        layout=layout,
         return_baselines=True,
     ).validate()
     page = generate_full_page(cfg)
@@ -1791,6 +1830,7 @@ def build_orli_synth_preview(q: dict) -> dict:
             "ruling": ruling,
             "bleed": bleed,
             "marginalia": marginalia,
+            "layout": layout,
         },
         "raw": _data_url(_cap_preview_img(raw_im)),
         "overlay": _data_url(_cap_preview_img(overlay_im)),

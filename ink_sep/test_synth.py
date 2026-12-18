@@ -361,6 +361,9 @@ class SynthTests(unittest.TestCase):
         self.assertGreater(tile["resolved"]["distractor_coverage_pct"], 5.0)
 
     def test_stationery_cover_surround(self):
+        from document_synth.synth import _BASE_HEBREW_WORDS
+        # Preserve the historical seeded stationery fixtures.
+        self.enterContext(patch("document_synth.synth.HEBREW_WORDS", _BASE_HEBREW_WORDS))
         # Patterned stationery cover produces high-frequency distractor surround with zero ink leakage outside page
         for seed in (7101, 7102, 7103, 7104):
             res = generate_patch(

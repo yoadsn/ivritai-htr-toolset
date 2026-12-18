@@ -1776,7 +1776,7 @@
         <button type="button" :class="{active: archModelKey==='pipeline'}" @click="switchArchModel('pipeline')">Strategy 2 Pipeline (Stage 1 → Stage 2)</button>
         <button type="button" :class="{active: archModelKey==='stage1'}" @click="switchArchModel('stage1')">Stage 1 · InkRegionDetector (ConvNeXt-Tiny FPN)</button>
         <button type="button" :class="{active: archModelKey==='stage2'}" @click="switchArchModel('stage2')">Stage 2 · InkSep-UNet (Local 9-ch R_lum)</button>
-        <button type="button" :class="{active: archModelKey==='orli'}" @click="switchArchModel('orli')">ORLI v2 + Cutout Head (Baselines + α_ink + Viterbi)</button>
+        <button type="button" :class="{active: archModelKey==='orli'}" @click="switchArchModel('orli')">ORLI v4 · R_lum + Cutout Head (Baselines + α_ink + Viterbi)</button>
       </div>
       <div style="display:flex;align-items:center;gap:8px">
         <span style="font-size:12px;color:var(--muted)">Inspect shapes for size:</span>
@@ -1819,21 +1819,21 @@
     <!-- Visual Interactive Architecture Diagram -->
     <div class="card">
       <div class="section-title">
-        <span x-text="archModelKey === 'orli' ? 'ORLI v2 + Added Cutout Detection Head (Click Any Module)' : (archModelKey === 'pipeline' ? 'Strategy 2 End-to-End Pipeline Flow (Click Any Stage)' : (archModelKey === 'stage1' ? 'Stage 1 Whole-Image InkRegionDetector (Click Any Module)' : 'Stage 2 Local InkSep-UNet Dataflow (Click Any Module)'))"></span>
+        <span x-text="archModelKey === 'orli' ? 'ORLI v4 · Base ORLI + Added R_lum Front-End & Cutout Head (Click Any Module)' : (archModelKey === 'pipeline' ? 'Strategy 2 End-to-End Pipeline Flow (Click Any Stage)' : (archModelKey === 'stage1' ? 'Stage 1 Whole-Image InkRegionDetector (Click Any Module)' : 'Stage 2 Local InkSep-UNet Dataflow (Click Any Module)'))"></span>
         <div style="display:flex;flex-wrap:wrap;gap:10px;font-weight:500;text-transform:none;letter-spacing:0">
           <span><span class="dot" style="background:#146b56"></span> Encoder / Skip</span>
           <span><span class="dot" style="background:#d97706"></span> Gate / ROI</span>
           <span><span class="dot" style="background:#7c3aed"></span> Global Context</span>
           <span><span class="dot" style="background:#2563eb"></span> Decoder</span>
           <span><span class="dot" style="background:#be185d"></span> Outputs</span>
-          <span x-show="archModelKey==='orli'" style="color:#c2410c;font-weight:700"><span class="dot" style="background:#ea580c"></span> + Added (Cutout Head)</span>
+          <span x-show="archModelKey==='orli'" style="color:#c2410c;font-weight:700"><span class="dot" style="background:#ea580c"></span> + Added to Base ORLI (v4 R_lum + Cutout)</span>
         </div>
       </div>
 
       <div class="arch-canvas-wrap">
-        <div class="arch-stage" :style="archModelKey==='orli' ? 'height:704px' : 'height:610px'">
+        <div class="arch-stage" :style="archModelKey==='orli' ? 'height:784px' : 'height:610px'">
           <!-- Static/dynamic SVG connection arrows -->
-          <div class="arch-svg-bg" :style="archModelKey==='orli' ? 'height:704px' : 'height:610px'" x-html="renderArchEdgesSvg()"></div>
+          <div class="arch-svg-bg" :style="archModelKey==='orli' ? 'height:784px' : 'height:610px'" x-html="renderArchEdgesSvg()"></div>
 
           <!-- Clickable HTML Module Cards -->
           <template x-for="n in (arch?.nodes || [])" :key="n.id">
@@ -1842,7 +1842,7 @@
                     :class="[archKindClass(n.kind), n.added_cutout ? 'added-cutout' : '', selectedArchNodeId === n.id ? 'selected' : '']"
                     :style="archNodeStyle(n.id)"
                     @click="selectedArchNodeId = n.id">
-              <span class="arch-added-pill" x-show="n.added_cutout">+ ADDED</span>
+              <span class="arch-added-pill" x-show="n.added_cutout" x-text="n.added_badge || '+ ADDED'"></span>
               <span class="n-kind" x-text="n.kind + (n.params ? ' · ' + fmtParams(n.params) : '')"></span>
               <span class="n-title" x-text="n.short"></span>
               <span class="n-shape" x-text="n.out_shape"></span>
@@ -1860,8 +1860,8 @@
       </div>
 
       <div x-show="selectedArchNode?.added_cutout"
-           style="margin-bottom:8px;padding:6px 9px;border-radius:7px;background:#fff7ed;border:1.5px dashed #ea580c;color:#9a3412;font-size:11.5px;font-weight:700">
-        + ADDED ON TOP OF BASE ORLI · Single-pass cutout detection module (replaces InkSep in deployment)
+           style="margin-bottom:8px;padding:6px 9px;border-radius:7px;background:#fff7ed;border:1.5px dashed #ea580c;color:#9a3412;font-size:11.5px;font-weight:700"
+           x-text="selectedArchNode?.added_banner || '+ ADDED ON TOP OF BASE ORLI · Single-pass cutout detection module (replaces InkSep in deployment)'">
       </div>
 
       <h2 x-text="selectedArchNode?.name"></h2>
@@ -3017,6 +3017,7 @@
       <button type="button" class="chip-btn" :class="{active: orliFtGroupFilter==='hebrew'}" @click="orliFtGroupFilter='hebrew'">Hebrew Val (6)</button>
       <button type="button" class="chip-btn" :class="{active: orliFtGroupFilter==='other'}" @click="orliFtGroupFilter='other'">Other Scripts (5)</button>
       <button type="button" class="chip-btn" :class="{active: orliFtGroupFilter==='marginalia'}" @click="orliFtGroupFilter='marginalia'">Marginalia (3)</button>
+      <button type="button" class="chip-btn" :class="{active: orliFtGroupFilter==='layout'}" @click="orliFtGroupFilter='layout'">Layouts</button>
       <button type="button" class="chip-btn" :class="{active: orliFtGroupFilter==='bleed'}" @click="orliFtGroupFilter='bleed'">Bleed (3)</button>
       <button type="button" class="chip-btn" :class="{active: orliFtGroupFilter==='real'}" @click="orliFtGroupFilter='real'">Real In-the-Wild (4)</button>
       <button type="button" class="chip-btn" :class="{active: orliFtGroupFilter==='pure_neg'}" @click="orliFtGroupFilter='pure_neg'">Pure Negative</button>
@@ -3203,7 +3204,7 @@
         </div>
         <div>
           <label style="display:block;font-size:11px;color:var(--muted)">Marginalia</label>
-          <select x-model="orliFtSynthCfg.marginalia">
+          <select x-model="orliFtSynthCfg.marginalia" :disabled="orliFtSynthCfg.layout !== 'off'">
             <option value="on">on</option>
             <option value="auto">auto (12%)</option>
             <option value="off">off</option>
@@ -3212,6 +3213,21 @@
         <div>
           <label style="display:block;font-size:11px;color:var(--muted)">Seed</label>
           <input type="number" style="width:90px" x-model.number="orliFtSynthCfg.seed">
+        </div>
+        <div>
+          <label style="display:block;font-size:11px;color:var(--muted)">Body layout</label>
+          <select x-model="orliFtSynthCfg.layout" @change="if ($event.target.value !== 'off') {
+            orliFtSynthCfg.composition = 'full_dense'; orliFtSynthCfg.marginalia = 'off';
+            if (!['hebrew_hand','hebrew_all','multiscript','exotic_scripts'].includes(orliFtSynthCfg.domain)) orliFtSynthCfg.domain = 'hebrew_hand';
+          }">
+            <option value="off">Default</option>
+            <option value="alternating">Alternating blocks</option>
+            <option value="list">Standalone list</option>
+            <option value="prose_list">Prose followed by list</option>
+            <option value="a4">A4 regions</option>
+            <option value="a5">A5 notebook</option>
+            <option value="note">Square note</option>
+          </select>
         </div>
         <button type="button" class="btn primary" :disabled="orliFtSynthBusy" @click="loadOrliFtSynthPreview()"
                 x-text="orliFtSynthBusy ? 'Generating…' : 'Generate Page'"></button>
@@ -4001,28 +4017,29 @@ const ARCH_LAYOUT_PIPELINE = {
 };
 
 const ARCH_LAYOUT_ORLI = {
-  // Left column: ConvNeXtV2-Tiny visual encoder
-  orli_input:          { x: 16,  y: 16,  w: 218, h: 68 },
-  orli_enc_stem:       { x: 16,  y: 112, w: 218, h: 74 },
-  orli_enc_s2:         { x: 16,  y: 212, w: 218, h: 72 },
-  orli_enc_s3:         { x: 16,  y: 310, w: 218, h: 72 },
+  // Left column: Input + v4 Added R_lum Prep/Stem + ConvNeXtV2-Tiny visual encoder
+  orli_input:          { x: 16,  y: 14,  w: 218, h: 64 },
+  orli_rlum_prep:      { x: 16,  y: 112, w: 218, h: 80 },
+  orli_enc_stem:       { x: 16,  y: 218, w: 218, h: 74 },
+  orli_enc_s2:         { x: 16,  y: 310, w: 218, h: 70 },
+  orli_enc_s3:         { x: 16,  y: 398, w: 218, h: 70 },
 
   // Middle column: RT-DETR style OrliHybridNeck
-  orli_neck_mem:       { x: 278, y: 36,  w: 238, h: 82 },
-  orli_neck_fpn:       { x: 278, y: 164, w: 238, h: 84 },
-  orli_neck_aifi:      { x: 278, y: 298, w: 238, h: 82 },
+  orli_neck_mem:       { x: 278, y: 40,  w: 238, h: 82 },
+  orli_neck_fpn:       { x: 278, y: 214, w: 238, h: 84 },
+  orli_neck_aifi:      { x: 278, y: 386, w: 238, h: 82 },
 
   // Right column: Autoregressive Fusion Decoder + Iterative & Local Curve Refiner
   orli_tok_embed:      { x: 562, y: 16,  w: 224, h: 68 },
   orli_decoder:        { x: 562, y: 108, w: 224, h: 86 },
   orli_anchors_iter:   { x: 562, y: 216, w: 224, h: 88 },
   orli_local_refine:   { x: 562, y: 326, w: 224, h: 88 },
-  orli_output:         { x: 562, y: 454, w: 224, h: 86 },
+  orli_output:         { x: 562, y: 526, w: 224, h: 88 },
 
   // Bottom Cutout Detection Zone (+ADDED ON TOP OF BASE ORLI)
-  orli_cutout_stem:    { x: 16,  y: 454, w: 218, h: 92 },
-  orli_cutout_fpn:     { x: 278, y: 454, w: 238, h: 96 },
-  orli_cutout_viterbi: { x: 278, y: 594, w: 508, h: 84 },
+  orli_cutout_stem:    { x: 16,  y: 526, w: 218, h: 92 },
+  orli_cutout_fpn:     { x: 278, y: 526, w: 238, h: 96 },
+  orli_cutout_viterbi: { x: 278, y: 666, w: 508, h: 84 },
 };
 
 const ORLI_IMG_CACHE = new Map();
@@ -4550,7 +4567,7 @@ function inkSepApp() {
     orliFtShowSynthQc: false,
     orliFtSynthBusy: false,
     orliFtSynthData: null,
-    orliFtSynthCfg: { domain: 'hebrew_hand', composition: 'two_page_spread', page_3d: 'off', curl: 'mild', marginalia: 'on', seed: 7102 },
+    orliFtSynthCfg: { domain: 'hebrew_hand', composition: 'two_page_spread', page_3d: 'off', curl: 'mild', marginalia: 'on', layout: 'off', seed: 7102 },
     orliFtFeedbackTagOptions: ['Split line', 'Merged lines', 'Missing words', 'Cross-fold split', 'Wrong reading order', 'Baseline offset', 'Unrealistic page', 'Good sample'],
     orliFtFbTags: [],
     orliFtFbNote: '',
@@ -6014,6 +6031,7 @@ function inkSepApp() {
           page_3d: this.orliFtSynthCfg.page_3d,
           curl: this.orliFtSynthCfg.curl,
           marginalia: this.orliFtSynthCfg.marginalia || 'off',
+          layout: this.orliFtSynthCfg.layout,
           seed: String(this.orliFtSynthCfg.seed),
         });
         const res = await fetch('/api/orli_synth_preview?' + qs.toString());
@@ -6691,13 +6709,17 @@ function inkSepApp() {
         `<marker id="arr-${c}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#${c}"/></marker>`
       ).join('');
 
-      const svgH = this.archModelKey === 'orli' ? 704 : 610;
+      const svgH = this.archModelKey === 'orli' ? 784 : 610;
       let bgZone = '';
       if (this.archModelKey === 'orli') {
         bgZone = `<g>
-          <path d="M 8,424 L 544,424 L 544,574 L 798,574 L 798,690 L 266,690 L 266,562 L 8,562 Z"
+          <rect x="8" y="86" width="234" height="118" rx="10"
                 fill="#fff7ed" fill-opacity="0.62" stroke="#ea580c" stroke-width="1.5" stroke-dasharray="6 4"/>
-          <text x="18" y="442" fill="#c2410c" font-size="10.5" font-weight="800" letter-spacing="0.05em">+ ADDED FOR CUTOUT DETECTION · REPLACES INKSEP (+633K PARAMS · +0.42%)</text>
+          <text x="16" y="101" fill="#c2410c" font-size="9.5" font-weight="800" letter-spacing="0.04em">+ ADDED (v4)</text>
+          <text x="140" y="101" fill="#c2410c" font-size="9.5" font-weight="800" letter-spacing="0.03em">9-CH R_LUM · +9.2K</text>
+          <path d="M 8,496 L 544,496 L 544,646 L 798,646 L 798,762 L 266,762 L 266,634 L 8,634 Z"
+                fill="#fff7ed" fill-opacity="0.62" stroke="#ea580c" stroke-width="1.5" stroke-dasharray="6 4"/>
+          <text x="18" y="514" fill="#c2410c" font-size="10.5" font-weight="800" letter-spacing="0.05em">+ ADDED FOR CUTOUT DETECTION · REPLACES INKSEP (+633K PARAMS · +0.42%)</text>
         </g>`;
       }
 

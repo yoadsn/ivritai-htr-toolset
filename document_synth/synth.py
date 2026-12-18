@@ -136,7 +136,7 @@ PRINTED_LATIN_HEADERS = [
     "Form B-12",
 ]
 
-HEBREW_WORDS = [
+_BASE_HEBREW_WORDS = [
     "רעיונות", "תחילתה", "של", "ידידות", "מופלאה", "האם", "גברים", "יכולים",
     "להראות", "את", "החולשה", "שלהם", "הרגע", "הזה", "קורה", "ממש", "בפגישה",
     "אני", "מתמקדת", "פה", "אבל", "הוא", "לא", "עושה", "זה", "בדרך", "אחרת",
@@ -153,7 +153,14 @@ HEBREW_WORDS = [
     "מחשבות", "יומן", "הערות", "פרק", "ראשון", "דוגמה", "כתיבה", "בעיפרון",
 ]
 
-LATIN_WORDS = [
+# Fixed, deduplicated word pool assembled from local transcript sources; the
+# generator never reads the original transcripts at runtime.
+HEBREW_WORDS = list(dict.fromkeys(
+    _BASE_HEBREW_WORDS
+    + Path(__file__).with_name("hebrew_words.txt").read_text(encoding="utf-8").splitlines()
+))
+
+_BASE_LATIN_WORDS = [
     "notes", "chapter", "draft", "morning", "because", "through", "between",
     "without", "always", "quiet", "light", "paper", "margin", "remember",
     "question", "sketch", "meaning", "pattern", "signal", "surface", "shadow",
@@ -161,6 +168,11 @@ LATIN_WORDS = [
     "letter", "phrase", "memory", "garden", "motion", "thread", "stream",
     "detail", "reason", "moment", "change", "visual", "bridge", "method",
 ]
+
+LATIN_WORDS = list(dict.fromkeys(
+    _BASE_LATIN_WORDS
+    + Path(__file__).with_name("english_words.txt").read_text(encoding="utf-8").splitlines()
+))
 
 CYRILLIC_WORDS = [
     "заметки", "утром", "страница", "письмо", "мысли", "свет", "бумага",
@@ -228,6 +240,7 @@ class SynthConfig:
     allow_surround: bool = True
     return_baselines: bool = False
     marginalia: str = "off"
+    layout: str = "off"
 
     def validate(self) -> "SynthConfig":
         if self.size not in (256, 384, 512):
@@ -246,6 +259,7 @@ class SynthConfig:
             ("page_3d", self.page_3d, PAGE_3D_MODES),
             ("bg_depth", self.bg_depth, BG_DEPTH_MODES),
             ("marginalia", self.marginalia, MARGINALIA_MODES),
+            ("layout", self.layout, ("off", "alternating", "a4", "a5", "note", "list", "prose_list")),
         )
         for name, val, allowed in checks:
             if val not in allowed:
@@ -775,6 +789,8 @@ def _draw_font_foreground(
     baselines_out: list[dict] | None = None,
     font_meta_out: dict | None = None,
     short_line_cfg: dict | None = None,
+    body_rows: dict | None = None,
+    markers: dict | None = None,
 ) -> tuple[np.ndarray, str, list[tuple[int, int, int, int]]]:
     """Render multi-line text using Hebrew, multi-script, or curated exotic/conlang fonts with natural jitter."""
     ss = 3 if stroke_scale == "micro" else 2
@@ -895,7 +911,7 @@ def _draw_font_foreground(
 
     # Measure exact typographic baseline y-offset (distance from draw.text y-origin to non-descender bottom)
     baseline_y_rel: float | None = None
-    if baselines_out is not None:
+    if baselines_out is not None or markers:
         if lang == "hebrew":
             ref_str = _filter_blacklisted_chars("בדהוחטיכלמנסעפצרת", char_blacklist)[:6] or "מ"
         elif exotic_entry is not None:
@@ -1010,7 +1026,10 @@ def _draw_font_foreground(
     for line_i, base_y in enumerate(line_ys):
         if line_i in skip_line_indices:
             continue
-        if rng.random() < (0.03 if stroke_scale == "micro" else 0.06):
+        if body_rows is not None:
+            if line_i not in body_rows:
+                continue
+        elif rng.random() < (0.03 if stroke_scale == "micro" else 0.06):
             continue  # occasional blank paragraph break
         line_word_anchors: list[tuple[float, float]] = []
         if exotic_entry is not None:
@@ -1054,7 +1073,50 @@ def _draw_font_foreground(
 
         max_cursor_x = float(W * ss - 12 * ss)
         is_short_line = line_i in short_line_map
-        if is_short_line:
+        marker = markers.get(line_i) if markers else None
+        if body_rows is not None:
+            # Fit whole words before drawing. Keep a common leading edge for
+            # continuation lines; never clip ink to create an artificial tail.
+            left, right, fill = body_rows[line_i]
+            if marker:
+                # Reserve the same leading column for every item, independently
+                # of the marker's glyph width. Exotic fonts may lack digits.
+                marker_edge = right if rtl else left
+                indent = min(0.34 * (right - left), line_spacing * 1.85)
+                if rtl:
+                    right -= indent
+                else:
+                    left += indent
+            budget = (right - left) * ss * fill
+            fitted = []
+            width = 0
+            for word in words:
+                if not word:
+                    continue
+                box = font.getbbox(word)
+                advance = box[2] - box[0]
+                if advance <= 0 or box[3] <= box[1]:
+                    continue
+                new_width = width + advance + (space_px if fitted else 0)
+                if new_width > budget:
+                    if fitted:
+                        break
+                    continue
+                fitted.append(word)
+                width = new_width
+            if not fitted:
+                # Very narrow notes or unbroken scripts may not fit one word.
+                for word in words:
+                    if not word:
+                        continue
+                    while len(word) > 1 and font.getlength(word) > budget:
+                        word = word[:-1]
+                    fitted = [word]
+                    width = font.getlength(word)
+                    break
+            words = fitted
+            cursor_x = right * ss - width if rtl else left * ss
+        elif is_short_line:
             sx0, sx1, n_short_w = short_line_map[line_i]
             srng = short_line_cfg["rng"]  # type: ignore[index]
             valid_w: list[tuple[str, int]] = []
@@ -1158,7 +1220,7 @@ def _draw_font_foreground(
                 by1 = min(H - 1, int((wy + bbox[3]) / ss))
                 if bx1 > bx0 + 2 and by1 > by0 + 2:
                     word_boxes.append((bx0, by0, bx1, by1))
-                if baselines_out is not None and bw > 2:
+                if (baselines_out is not None or marker) and bw > 2:
                     wx0 = float(cursor_x) / ss
                     wx1 = float(cursor_x + bw) / ss
                     wy_top = float(wy + bbox[1]) / ss
@@ -1202,8 +1264,33 @@ def _draw_font_foreground(
                             my_top = wy + bbox[1] - float(rng.uniform(1.8, 4.0)) * ss
                             draw.ellipse((mx - dot_r, my_top - dot_r, mx + dot_r, my_top + dot_r), fill=245)
 
-            cursor_x += bw + space_px * float(rng.uniform(0.75, 1.35))
+            cursor_x += bw + space_px * (1.0 if body_rows is not None else float(rng.uniform(0.75, 1.35)))
             line_drift += float(rng.uniform(-1.1, 1.1)) * ss
+
+        if marker and line_word_anchors:
+            # Draw before elastic/page warps, so marker ink and the single
+            # baseline spanning marker + text undergo the same transformation.
+            ref_y = line_word_anchors[-1 if rtl else 0][1]
+            height = max(5, round(line_spacing * ss * (0.22 if marker in "-•" else 0.47)))
+            width = min(round(indent * ss * 0.62), round(line_spacing * ss * (0.34 * len(marker) + 0.10)))
+            patch = Image.new("L", (width, height))
+            pen = ImageDraw.Draw(patch)
+            if marker == "•":
+                radius = height // 2
+                pen.ellipse((width // 2 - radius, 0, width // 2 + radius, height - 1), fill=255)
+            elif marker == "-":
+                pen.line((0, height // 2, width - 1, height // 2), fill=255, width=max(1, height // 4))
+            else:
+                face = ImageFont.load_default(size=height * 2)
+                text = marker[::-1].translate(str.maketrans("()", ")(")) if rtl else marker
+                box = face.getbbox(text)
+                glyph = Image.new("L", (box[2] - box[0], box[3] - box[1]))
+                ImageDraw.Draw(glyph).text((-box[0], -box[1]), text, font=face, fill=255)
+                patch = glyph.resize((width, height), Image.Resampling.LANCZOS)
+            x = round(marker_edge * ss) - (width if rtl else 0)
+            y = round((ref_y - line_spacing * 0.25) * ss - height / 2)
+            canvas.paste(255, (x, y), patch)
+            line_word_anchors.insert(len(line_word_anchors) if rtl else 0, (marker_edge, ref_y))
 
         if baselines_out is not None and len(line_word_anchors) >= 2:
             arr_pts = np.asarray(line_word_anchors, dtype=np.float32)
@@ -3035,9 +3122,10 @@ def _apply_binder_and_stacked_edges(
             distractor = np.maximum(distractor, in_strip.astype(np.float32))
             edge_exclude = np.maximum(edge_exclude, in_strip.astype(np.float32))
 
-    # 3. Single-wire & bold double-wire twin-loop spiral coils along left/right/top/center seam (wild_24, wild_30, wild_31)
+    # Center bindings belong exclusively to _apply_center_spread_spine, which
+    # reserves a gutter in the raster, ink target and baseline geometry.
     if rng.random() < 0.65:
-        coil_pos = str(rng.choice(["left", "right", "top", "center"], p=[0.28, 0.30, 0.24, 0.18]))
+        coil_pos = str(rng.choice(["left", "right", "top"], p=[0.37, 0.39, 0.24]))
         ss_c = 2
         coil_img = Image.new("L", (W * ss_c, H * ss_c), 0)
         hl_img = Image.new("L", (W * ss_c, H * ss_c), 0)
@@ -3091,13 +3179,9 @@ def _apply_binder_and_stacked_edges(
         else:
             if coil_pos == "left":
                 coil_x = pad + float(rng.uniform(vis_w * 0.025, vis_w * 0.055))
-            elif coil_pos == "right":
-                coil_x = pad + vis_w - float(rng.uniform(vis_w * 0.025, vis_w * 0.055))
             else:
-                coil_x = pad + vis_w * 0.50
+                coil_x = pad + vis_w - float(rng.uniform(vis_w * 0.025, vis_w * 0.055))
             cy = float(pad)
-            if coil_pos == "center":
-                cd.line(((coil_x * ss_c, 0), (coil_x * ss_c, H * ss_c)), fill=145, width=max(2, int(2.2 * ss_c)))
             while cy < H - pad:
                 hr = float(rng.uniform(2.6, 4.2))
                 for hx in (coil_x - half_w - 1.5, coil_x + half_w + 1.5):
@@ -4335,7 +4419,9 @@ def _apply_center_spread_spine(
         #   OR leave the continuous lines intact right across the fold crease (40%)!
         clear_visual_gutter = has_spiral or bool(rng.random() < 0.60)
         if clear_visual_gutter:
-            eff_half = max(gutter_half, 18.0 if has_spiral else 20.0)
+            # Holes extend up to 17 + 5.2 px from the spine. Leave blank
+            # paper beyond the punches even after the soft edge transition.
+            eff_half = max(gutter_half, 27.0 if has_spiral else 20.0)
             gut_soft = np.clip((eff_half + 1.5 - np.abs(xx - cx)) / 2.5, 0.0, 1.0).astype(np.float32)
             R_page = R_page * (1.0 - gut_soft[:, :, None]) + R_base * gut_soft[:, :, None]
             alpha_ink = alpha_ink * (np.abs(xx - cx) >= eff_half).astype(np.float32)
@@ -4428,7 +4514,9 @@ def _filter_lines_and_region(
         if len(safe_ys) >= 2:
             in_page_ys = safe_ys
 
-    if composition == "sparse_partial":
+    if composition == "layout":
+        fill_mode = "full"
+    elif composition == "sparse_partial":
         fill_mode = str(rng.choice(["upper_block", "lower_block", "scattered_sparse", "side_column"], p=[0.36, 0.24, 0.26, 0.14]))
     elif composition == "page_on_surround":
         fill_mode = str(rng.choice(["full", "upper_block", "scattered_sparse", "lower_block"], p=[0.38, 0.34, 0.16, 0.12]))
@@ -4700,6 +4788,11 @@ def _render_scene(
     # Shared line grid so foreground text and horizontal notebook rulings align naturally
     spacing_ranges = {"micro": (15.5, 23.0), "fine": (24.0, 40.0), "medium": (36.0, 54.0), "thick": (48.0, 70.0)}
     line_spacing = float(rng.uniform(*spacing_ranges[scale_resolved]))
+    if cfg.layout != "off":
+        from .layouts import PITCH, plan_list, plan_rows
+
+        top, bottom, _, _ = page_box or (0, 0, 0, 0)
+        line_spacing = max(16, vis_h * (1 - top - bottom) * PITCH[cfg.layout] * rng.uniform(0.9, 1.1))
     stroke_px = {
         "micro": float(rng.uniform(0.85, 1.40)),
         "fine": float(rng.uniform(1.4, 2.2)),
@@ -4717,7 +4810,7 @@ def _render_scene(
             vis_w,
             pad,
             page_box,
-            composition_resolved,
+            "layout" if cfg.layout != "off" else composition_resolved,
             tight_edge=cfg.hard_shadows,
             line_spacing=line_spacing,
             clean_lines=cfg.return_baselines,
@@ -4733,7 +4826,7 @@ def _render_scene(
     side_margin_rect: tuple[float, float, float, float] | None = None
     short_line_cfg: dict | None = None
     font_meta: dict | None = None
-    if cfg.marginalia != "off" and is_full_page and domain_resolved != "pure_negative":
+    if cfg.layout == "off" and cfg.marginalia != "off" and is_full_page and domain_resolved != "pure_negative":
         marg_rng = np.random.default_rng((int(cfg.seed) * 2654435761 + 97) & 0xFFFFFFFF)
         marginalia_active = True if cfg.marginalia == "on" else bool(marg_rng.random() < 0.12)
         if marginalia_active:
@@ -4800,6 +4893,7 @@ def _render_scene(
     # and fills empty rows below/above (uses an isolated child RNG so other modes stay bit-identical).
     if (
         bleed_resolved == "heavy"
+        and cfg.layout == "off"
         and short_line_cfg is None
         and is_full_page
         and domain_resolved not in ("pure_negative", "math_notes", "asemic", "casia_online")
@@ -4864,6 +4958,20 @@ def _render_scene(
             baselines_out=raw_baselines,
         )
     else:
+        body_rows = None
+        markers = {}
+        if cfg.layout != "off" and region_keep_mask is not None:
+            cols = np.flatnonzero(region_keep_mask.any(axis=0))
+            x0, span = int(cols[0]), int(cols[-1] - cols[0])
+            if cfg.layout in ("list", "prose_list"):
+                rows, markers = plan_list(rng, cfg.layout, len(active_line_ys))
+            else:
+                rows = plan_rows(rng, cfg.layout, len(active_line_ys))
+            body_rows = {
+                i: (x0 + span * left, x0 + span * right, fill)
+                for i, (left, right, fill) in rows.items()
+            }
+            fill_mode = cfg.layout
         alpha_ink, source_desc, word_boxes = _draw_font_foreground(
             rng,
             H,
@@ -4878,6 +4986,8 @@ def _render_scene(
             baselines_out=raw_baselines,
             font_meta_out=font_meta,
             short_line_cfg=short_line_cfg,
+            body_rows=body_rows,
+            markers=markers,
         )
 
     if region_keep_mask is not None and domain_resolved != "pure_negative":
@@ -5149,12 +5259,9 @@ def _render_scene(
     spine_cx: float | None = None
     gutter_half: float = 0.0
     if composition_resolved == "two_page_spread":
-        if cfg.return_baselines:
-            R_page, alpha_ink, distractor, spine_cx, gutter_half = _apply_center_spread_spine(
-                rng, R_page, alpha_ink, distractor, pad=pad, return_gutter_info=True, R_base=R_base
-            )
-        else:
-            R_page, alpha_ink, distractor = _apply_center_spread_spine(rng, R_page, alpha_ink, distractor, pad=pad)
+        R_page, alpha_ink, distractor, spine_cx, gutter_half = _apply_center_spread_spine(
+            rng, R_page, alpha_ink, distractor, pad=pad, return_gutter_info=True, R_base=R_base
+        )
 
     # 6. Punched/torn binder holes, stacked card edges, spiral coils (wild_21, wild_24, wild_30, wild_31)
     edge_exclude_mask = np.zeros((H, W), dtype=np.float32)
@@ -5341,6 +5448,7 @@ def _render_scene(
         "resolved": {
             "composition": composition_resolved,
             "fill_mode": fill_mode,
+            "list_markers": list(markers.values()) if cfg.layout in ("list", "prose_list") and fill_mode == cfg.layout else [],
             "page_size": f"{vis_w}x{vis_h}",
             "domain": domain_resolved,
             "source": source_desc,
@@ -5593,6 +5701,8 @@ def generate_full_page(
             sizes = [(640, 896), (704, 960), (768, 1024)]
         else:
             sizes = [(640, 896), (704, 960), (768, 1024), (896, 640)]
+        if cfg.layout != "off":
+            sizes = [(768, 768)] if cfg.layout == "note" else [(640, 896), (704, 960), (768, 1024)]
         vis_w, vis_h = sizes[int(rng.integers(0, len(sizes)))]
     else:
         vis_w, vis_h = int(page_w), int(page_h)

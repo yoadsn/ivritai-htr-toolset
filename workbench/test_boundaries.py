@@ -85,7 +85,7 @@ class TestRepoBoundaries(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             dest = Path(directory) / "document_synth"
             dest.mkdir()
-            for name in ("__init__.py", "synth.py", "page3d.py", "math_render.py"):
+            for name in ("__init__.py", "synth.py", "layouts.py", "page3d.py", "math_render.py", "hebrew_words.txt", "english_words.txt"):
                 shutil.copyfile(ROOT / "document_synth" / name, dest / name)
             result = subprocess.run(
                 [sys.executable, "-c",
@@ -110,6 +110,9 @@ class TestRepoBoundaries(unittest.TestCase):
         self.assertNotIn("!document_synth/", DOCKERIGNORE_INFER)
         self.assertNotIn("COPY document_synth", DOCKERFILE_INFER)
         self.assertIn("COPY document_synth", (ROOT / "inksep/gcp-train/Dockerfile").read_text())
+        orli_train_df = (ROOT / "orli/gcp-train/Dockerfile").read_text()
+        self.assertIn("COPY document_synth", orli_train_df)
+        self.assertNotIn("COPY ink_sep/*.py", orli_train_df)
 
     def test_workbench_start_does_not_load_orli(self):
         result = subprocess.run(

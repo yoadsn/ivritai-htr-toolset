@@ -93,6 +93,10 @@ def load_default_anchors() -> list[list[float]]:
     return json.loads(anchors_path.read_text(encoding="utf-8"))
 
 
+ENCODER_INPUT_MODES = ("rgb", "rlum9ch")
+MASK_STEM_MODES = ("legacy", "rlum_ms")
+
+
 @dataclass
 class OrliConfig:
     model_variant: str = "tiny"
@@ -101,11 +105,21 @@ class OrliConfig:
     anchors: list[list[float]] | None = None
     max_predicted_lines: int = 256
     enable_ink_mask: bool = False
+    encoder_input_mode: str = "rgb"
+    mask_stem_mode: str = "legacy"
 
     def __post_init__(self) -> None:
         if self.model_variant not in MODEL_VARIANTS:
             raise ValueError(
                 f"Unknown model_variant {self.model_variant!r}; expected one of {list(MODEL_VARIANTS)}"
+            )
+        if self.encoder_input_mode not in ENCODER_INPUT_MODES:
+            raise ValueError(
+                f"Unknown encoder_input_mode {self.encoder_input_mode!r}; expected one of {ENCODER_INPUT_MODES}"
+            )
+        if self.mask_stem_mode not in MASK_STEM_MODES:
+            raise ValueError(
+                f"Unknown mask_stem_mode {self.mask_stem_mode!r}; expected one of {MASK_STEM_MODES}"
             )
         self.image_size = (int(self.image_size[0]), int(self.image_size[1]))
         self.baseline_num_points = int(self.baseline_num_points)
@@ -130,6 +144,8 @@ class OrliConfig:
             anchors=data.get("anchors"),
             max_predicted_lines=int(data.get("max_predicted_lines", 256)),
             enable_ink_mask=bool(data.get("enable_ink_mask", False)),
+            encoder_input_mode=str(data.get("encoder_input_mode", "rgb")),
+            mask_stem_mode=str(data.get("mask_stem_mode", "legacy")),
         )
 
 
@@ -204,27 +220,28 @@ def _gn(ch: int, max_groups: int = 8) -> nn.GroupNorm:
     return nn.GroupNorm(g, ch, eps=1e-6)
 
 
-class LocalLogContrastStem(nn.Module):
-    """Lightweight stride-2 local Beer-Lambert contrast + luminance-reflectance stem (ADDED for cutout head).
+class OrliEncoderInputPrep(nn.Module):
+    """Fixed FP32 9-channel [norm_RGB, Delta_I, centered R_lum] encoder preprocessor (ORLI v4).
 
-    Recovers [0, 1] RGB from ORLI's ImageNet-normalized input, computes 9-channel
-    (RGB + Delta_I + R_lum) cues, and extracts sharp 1/2-resolution (960x720) stroke
-    detail features so fine ascenders/descenders and narrow gutters remain crisp.
+    Mirrors InkSep v7+'s shadow-flattening front-end at ORLI's 1920x1440 scale:
+      - ch 0..2: original ImageNet-normalized RGB (exact Step-0 identity with pretrained RGB stem)
+      - ch 3..5: Delta_I = log(G_18(RGB) + 1e-3) - log(RGB + 1e-3) clamped to [-2.5, 4.0]
+      - ch 6..8: R_lum = ((RGB / (G_80(L) + 0.04)).clamp(0, 1.5) - 1.0) / 0.25
+    Low-frequency background fields are blurred on 1/2 and 1/4 grids and upsampled bilinearly.
     """
 
-    def __init__(self, out_channels: int = 32, sigma: float = 10.0, sigma_refl: float = 40.0) -> None:
+    def __init__(self, sigma_half: float = 9.0, sigma_refl_quarter: float = 20.0) -> None:
         super().__init__()
-        self.out_channels = int(out_channels)
-        self.radius = max(1, int(round(2.5 * sigma)))
-        coords = torch.arange(-self.radius, self.radius + 1, dtype=torch.float32)
-        k1 = torch.exp(-0.5 * (coords / float(sigma)) ** 2)
+        self.radius_half = max(1, int(round(2.5 * sigma_half)))
+        c1 = torch.arange(-self.radius_half, self.radius_half + 1, dtype=torch.float32)
+        k1 = torch.exp(-0.5 * (c1 / float(sigma_half)) ** 2)
         k1 = k1 / k1.sum()
         self.register_buffer("k_h", k1.view(1, 1, 1, -1).repeat(3, 1, 1, 1), persistent=False)
         self.register_buffer("k_v", k1.view(1, 1, -1, 1).repeat(3, 1, 1, 1), persistent=False)
 
-        self.radius_refl = max(1, int(round(2.5 * sigma_refl)))
+        self.radius_refl = max(1, int(round(2.5 * sigma_refl_quarter)))
         cr = torch.arange(-self.radius_refl, self.radius_refl + 1, dtype=torch.float32)
-        kr = torch.exp(-0.5 * (cr / float(sigma_refl)) ** 2)
+        kr = torch.exp(-0.5 * (cr / float(sigma_refl_quarter)) ** 2)
         kr = kr / kr.sum()
         self.register_buffer("k_h_refl", kr.view(1, 1, 1, -1), persistent=False)
         self.register_buffer("k_v_refl", kr.view(1, 1, -1, 1), persistent=False)
@@ -236,8 +253,131 @@ class LocalLogContrastStem(nn.Module):
             "img_std", torch.tensor(IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1), persistent=False
         )
 
+    @staticmethod
+    def _sep_blur(x: torch.Tensor, k_h: torch.Tensor, k_v: torch.Tensor, radius: int, groups: int) -> torch.Tensor:
+        _, _, h, w = x.shape
+        mw = "reflect" if radius < w else "replicate"
+        mh = "reflect" if radius < h else "replicate"
+        b = F.pad(x, (radius, radius, 0, 0), mode=mw)
+        b = F.conv2d(b, k_h, groups=groups)
+        b = F.pad(b, (0, 0, radius, radius), mode=mh)
+        b = F.conv2d(b, k_v, groups=groups)
+        return b
+
+    def forward(self, norm_rgb: torch.Tensor) -> torch.Tensor:
+        in_dtype = norm_rgb.dtype
+        H, W = norm_rgb.shape[-2:]
+        x = norm_rgb.float()
+        rgb01 = (x * self.img_std + self.img_mean).clamp(0.0, 1.0)
+
+        # Stroke-scale Beer-Lambert contrast (G_18 approximated via 1/2-res G_9)
+        h2, w2 = max(1, H // 2), max(1, W // 2)
+        rgb_half = F.interpolate(rgb01, size=(h2, w2), mode="area") if (h2 < H or w2 < W) else rgb01
+        bg_half = self._sep_blur(rgb_half, self.k_h, self.k_v, self.radius_half, groups=3)
+        bg = F.interpolate(bg_half, size=(H, W), mode="bilinear", align_corners=False) if (h2 < H or w2 < W) else bg_half
+        delta_i = (torch.log(bg.clamp_min(0.0) + 1e-3) - torch.log(rgb01 + 1e-3)).clamp(-2.5, 4.0)
+
+        # Broad shadow-flattening reflectance (G_80 approximated via 1/4-res G_20)
+        lum = 0.299 * rgb01[:, 0:1] + 0.587 * rgb01[:, 1:2] + 0.114 * rgb01[:, 2:3]
+        h4, w4 = max(1, H // 4), max(1, W // 4)
+        lum_q = F.interpolate(lum, size=(h4, w4), mode="area") if (h4 < H or w4 < W) else lum
+        bg_lum_q = self._sep_blur(lum_q, self.k_h_refl, self.k_v_refl, self.radius_refl, groups=1)
+        bg_lum = (
+            F.interpolate(bg_lum_q, size=(H, W), mode="bilinear", align_corners=False)
+            if (h4 < H or w4 < W)
+            else bg_lum_q
+        )
+        r_lum = ((rgb01 / (bg_lum.clamp_min(0.0) + 0.04)).clamp(0.0, 1.5) - 1.0) / 0.25
+
+        return torch.cat([x, delta_i, r_lum], dim=1).to(dtype=in_dtype)
+
+
+class RlumStem(nn.Module):
+    """Split 9-channel stem: pretrained 3-ch RGB conv + zero-init 6-ch (Delta_I + R_lum) conv.
+
+    Mathematically identical to a single Conv2d(9, out, k=4, s=4) while allowing exact Step-0
+    warm-start parity from 3-ch orli_base weights and independent AdamW LR/moments on extra channels.
+    """
+
+    def __init__(self, rgb_conv: nn.Conv2d, extra_channels: int = 6) -> None:
+        super().__init__()
+        self.rgb_conv = rgb_conv
+        self.extra_conv = nn.Conv2d(
+            int(extra_channels),
+            rgb_conv.out_channels,
+            kernel_size=rgb_conv.kernel_size,
+            stride=rgb_conv.stride,
+            padding=rgb_conv.padding,
+            dilation=rgb_conv.dilation,
+            groups=rgb_conv.groups,
+            bias=False,
+        )
+        nn.init.zeros_(self.extra_conv.weight)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.rgb_conv(x[:, :3]) + self.extra_conv(x[:, 3:])
+
+
+class LocalLogContrastStem(nn.Module):
+    """Lightweight stride-2 local Beer-Lambert contrast + luminance-reflectance stem (ADDED for cutout head).
+
+    Supports two modes:
+      - ``legacy`` (v2/v4): 9-ch ``[rgb01, Delta_I(G_10), R_lum(G_40)]`` -> ``out_channels`` (32 ch)
+      - ``rlum_ms`` (v4.1): 12-ch ``[rgb01, Delta_I_micro(G_5), Delta_I_stroke(G_18), centered R_lum(G_80)]``
+        -> ``out_channels`` (48 ch). Reuses ``OrliEncoderInputPrep``'s ``Delta_I(G_18)`` and wide
+        ``R_lum(G_80)`` when passed via ``precomputed_prep`` (zero duplicate wide blur) and adds
+        full-resolution micro-edge ``Delta_I(G_5)`` to separate crisp faint nib edges from blurry verso bleed.
+    """
+
+    def __init__(
+        self,
+        out_channels: int = 32,
+        sigma: float = 10.0,
+        sigma_refl: float = 40.0,
+        mode: str = "legacy",
+    ) -> None:
+        super().__init__()
+        if mode not in MASK_STEM_MODES:
+            raise ValueError(f"Unknown LocalLogContrastStem mode {mode!r}; expected one of {MASK_STEM_MODES}")
+        self.mode = str(mode)
+        self.out_channels = int(out_channels)
+        self.in_channels = 12 if self.mode == "rlum_ms" else 9
+
+        if self.mode == "rlum_ms":
+            # Full-res micro-edge Beer-Lambert kernel (sigma=5 px, radius=12 px)
+            sigma_micro = 5.0
+            self.radius_micro = max(1, int(round(2.5 * sigma_micro)))
+            cm = torch.arange(-self.radius_micro, self.radius_micro + 1, dtype=torch.float32)
+            km = torch.exp(-0.5 * (cm / sigma_micro) ** 2)
+            km = km / km.sum()
+            self.register_buffer("k_h_micro", km.view(1, 1, 1, -1).repeat(3, 1, 1, 1), persistent=False)
+            self.register_buffer("k_v_micro", km.view(1, 1, -1, 1).repeat(3, 1, 1, 1), persistent=False)
+            # Fallback 1/2-res G_9 and 1/4-res G_20 kernels when precomputed_prep is absent
+            self.fallback_prep = OrliEncoderInputPrep()
+        else:
+            self.radius = max(1, int(round(2.5 * sigma)))
+            coords = torch.arange(-self.radius, self.radius + 1, dtype=torch.float32)
+            k1 = torch.exp(-0.5 * (coords / float(sigma)) ** 2)
+            k1 = k1 / k1.sum()
+            self.register_buffer("k_h", k1.view(1, 1, 1, -1).repeat(3, 1, 1, 1), persistent=False)
+            self.register_buffer("k_v", k1.view(1, 1, -1, 1).repeat(3, 1, 1, 1), persistent=False)
+
+            self.radius_refl = max(1, int(round(2.5 * sigma_refl)))
+            cr = torch.arange(-self.radius_refl, self.radius_refl + 1, dtype=torch.float32)
+            kr = torch.exp(-0.5 * (cr / float(sigma_refl)) ** 2)
+            kr = kr / kr.sum()
+            self.register_buffer("k_h_refl", kr.view(1, 1, 1, -1), persistent=False)
+            self.register_buffer("k_v_refl", kr.view(1, 1, -1, 1), persistent=False)
+
+        self.register_buffer(
+            "img_mean", torch.tensor(IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1), persistent=False
+        )
+        self.register_buffer(
+            "img_std", torch.tensor(IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1), persistent=False
+        )
+
         self.conv = nn.Sequential(
-            nn.Conv2d(9, out_channels, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.Conv2d(self.in_channels, out_channels, kernel_size=3, stride=2, padding=1, bias=False),
             _gn(out_channels),
             nn.GELU(),
             nn.Conv2d(out_channels, out_channels, kernel_size=3, stride=1, padding=1, bias=False),
@@ -256,11 +396,25 @@ class LocalLogContrastStem(nn.Module):
         b = F.conv2d(b, k_v, groups=groups)
         return b
 
-    def forward(self, norm_rgb: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        norm_rgb: torch.Tensor,
+        precomputed_prep: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         # Compute local contrast in fp32 for numeric stability under bf16 autocast
         in_dtype = norm_rgb.dtype
         x = norm_rgb.float()
         rgb01 = (x * self.img_std + self.img_mean).clamp(0.0, 1.0)
+        if self.mode == "rlum_ms":
+            bg_micro = self._sep_blur(rgb01, self.k_h_micro, self.k_v_micro, self.radius_micro, groups=3)
+            delta_micro = (torch.log(bg_micro.clamp_min(0.0) + 1e-3) - torch.log(rgb01 + 1e-3)).clamp(-2.5, 4.0)
+            if precomputed_prep is not None and precomputed_prep.shape[1] >= 9:
+                extra6 = precomputed_prep[:, 3:9].float()
+            else:
+                extra6 = self.fallback_prep(x)[:, 3:9].float()
+            feats = torch.cat([rgb01, delta_micro, extra6], dim=1).to(dtype=in_dtype)
+            return self.conv(feats)
+
         bg = self._sep_blur(rgb01, self.k_h, self.k_v, self.radius, groups=3)
         delta_i = torch.log(bg + 1e-3) - torch.log(rgb01 + 1e-3)
         lum = 0.299 * rgb01[:, 0:1] + 0.587 * rgb01[:, 1:2] + 0.114 * rgb01[:, 2:3]
@@ -293,7 +447,7 @@ class InkMaskFPNHead(nn.Module):
     Fuses three complementary signals:
       1. Bleed- & ruling-aware OrliHybridNeck pyramid (1/8, 1/16, 1/32, 256 ch)
       2. ConvNeXtV2 Stage 0 tap (1/4 res, 96 ch, already computed by ORLI's encoder)
-      3. LocalLogContrastStem (1/2 res, 32 ch, sharp local stroke detail)
+      3. LocalLogContrastStem (1/2 res, 32 ch legacy or 48 ch rlum_ms sharp local stroke detail)
     Outputs soft foreground ink logits `(B, 1, H/2, W/2)` (e.g. `960x720` for `1920x1440`),
     feeding CC-aware Viterbi seam carving without requiring InkSep in production.
     """
@@ -304,10 +458,14 @@ class InkMaskFPNHead(nn.Module):
         num_neck_levels: int = 3,
         stage0_dim: int = 96,
         fpn_dim: int = 96,
-        stem_dim: int = 32,
+        stem_dim: int | None = None,
+        stem_mode: str = "legacy",
     ) -> None:
         super().__init__()
-        self.detail_stem = LocalLogContrastStem(out_channels=stem_dim)
+        eff_stem_dim = int(stem_dim) if stem_dim is not None else (48 if stem_mode == "rlum_ms" else 32)
+        self.stem_mode = str(stem_mode)
+        self.stem_dim = eff_stem_dim
+        self.detail_stem = LocalLogContrastStem(out_channels=eff_stem_dim, mode=stem_mode)
         self.neck_projs = nn.ModuleList(
             [
                 nn.Sequential(
@@ -325,7 +483,7 @@ class InkMaskFPNHead(nn.Module):
             nn.GELU(),
         )
         self.fuse_s4 = _ConvBlock(fpn_dim + 64, fpn_dim)
-        self.fuse_s2 = _ConvBlock(fpn_dim + stem_dim, 64)
+        self.fuse_s2 = _ConvBlock(fpn_dim + eff_stem_dim, 64)
         self.refine_s2 = nn.Sequential(
             nn.Conv2d(64, 32, kernel_size=3, padding=1, bias=False),
             _gn(32),
@@ -340,6 +498,7 @@ class InkMaskFPNHead(nn.Module):
         encoder_input: torch.Tensor,
         stage0_feat: torch.Tensor,
         neck_pyramid: list[torch.Tensor],
+        precomputed_prep: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # 1. Merge bleed-aware OrliHybridNeck pyramid at 1/8 resolution
         p_base = self.neck_projs[0](neck_pyramid[0])
@@ -359,7 +518,7 @@ class InkMaskFPNHead(nn.Module):
         f4 = self.fuse_s4(f4_in)
 
         # 3. Upsample 1/4 -> 1/2 and fuse with LocalLogContrast stride-2 detail stem
-        stem2 = self.detail_stem(encoder_input)
+        stem2 = self.detail_stem(encoder_input, precomputed_prep=precomputed_prep)
         h2, w2 = stem2.shape[-2:]
         f2_in = torch.cat(
             [F.interpolate(f4, size=(h2, w2), mode="bilinear", align_corners=False), stem2],
@@ -383,8 +542,10 @@ class OrliModel(nn.Module):
         self.baseline_num_points = int(config.baseline_num_points)
         self.baseline_dim = curve_vector_dim(self.baseline_num_points)
         self.encoder_frozen = False
+        self.encoder_freeze_mode = "none"
         self.baseline_frozen = False
         self.enable_ink_mask = bool(config.enable_ink_mask)
+        self.encoder_input_mode = str(config.encoder_input_mode)
 
         vcfg = MODEL_VARIANTS[config.model_variant]
         neck_encoder_idxs = list(vcfg["encoder_idxs"])
@@ -403,6 +564,13 @@ class OrliModel(nn.Module):
             features_only=True,
             out_indices=out_indices,
         )
+        if self.encoder_input_mode == "rlum9ch":
+            if not isinstance(getattr(encoder_model, "stem_0", None), nn.Conv2d):
+                raise RuntimeError("Expected ConvNeXtV2 stem_0 Conv2d for encoder_input_mode='rlum9ch'")
+            encoder_model.stem_0 = RlumStem(encoder_model.stem_0, extra_channels=6)
+            self.input_prep: OrliEncoderInputPrep | None = OrliEncoderInputPrep()
+        else:
+            self.input_prep = None
 
         H, W = config.image_size
         encoder_sizes = [
@@ -453,6 +621,7 @@ class OrliModel(nn.Module):
                 neck_dim=int(vcfg["neck_hidden_dim"]),
                 num_neck_levels=len(neck_encoder_idxs),
                 stage0_dim=stage0_dim,
+                stem_mode=config.mask_stem_mode,
             )
 
         self.nn = nn.ModuleDict(modules)
@@ -469,12 +638,32 @@ class OrliModel(nn.Module):
             enc.model.set_grad_checkpointing(enabled)
         self.nn["decoder"].gradient_checkpointing = bool(enabled)
 
+    def set_encoder_freeze_mode(self, mode: str) -> None:
+        """Freeze encoder stages: 'all' (entire encoder), 'deep' (keep stem + stages_0 trainable), or 'none'."""
+        if mode not in ("all", "deep", "none"):
+            raise ValueError(f"Unknown encoder freeze mode {mode!r}; expected 'all', 'deep', or 'none'")
+        self.encoder_freeze_mode = mode
+        self.encoder_frozen = mode == "all"
+        enc = self.nn["encoder"]
+        if mode == "all":
+            for p in enc.parameters():
+                p.requires_grad_(False)
+            enc.eval()
+        elif mode == "none":
+            for p in enc.parameters():
+                p.requires_grad_(True)
+        else:
+            # 'deep': unfreeze stem_0, stem_1, stages_0 (<1% of encoder); freeze stages_1..3
+            trainable_children = {"stem_0", "stem_1", "stages_0"}
+            for name, child in enc.named_children():
+                is_trainable = name in trainable_children
+                for p in child.parameters():
+                    p.requires_grad_(is_trainable)
+                if not is_trainable:
+                    child.eval()
+
     def freeze_encoder(self, freeze: bool = True) -> None:
-        self.encoder_frozen = bool(freeze)
-        for p in self.nn["encoder"].parameters():
-            p.requires_grad_(not freeze)
-        if freeze:
-            self.nn["encoder"].eval()
+        self.set_encoder_freeze_mode("all" if freeze else "none")
 
     def freeze_baseline_for_mask_training(self, freeze: bool = True) -> None:
         """Freeze 100% of ORLI baseline weights (encoder, neck, decoder, regressor), leaving only ink_mask_head trainable."""
@@ -482,6 +671,7 @@ class OrliModel(nn.Module):
             raise RuntimeError("freeze_baseline_for_mask_training requires enable_ink_mask=True")
         self.baseline_frozen = bool(freeze)
         self.encoder_frozen = bool(freeze)
+        self.encoder_freeze_mode = "all" if freeze else "none"
         for key in ("encoder", "adapter", "decoder", "regressor"):
             mod = self.nn[key]
             for p in mod.parameters():
@@ -496,9 +686,19 @@ class OrliModel(nn.Module):
         if mode and self.baseline_frozen:
             for key in ("encoder", "adapter", "decoder", "regressor"):
                 self.nn[key].eval()
-        elif mode and self.encoder_frozen:
+        elif mode and self.encoder_freeze_mode == "all":
             self.nn["encoder"].eval()
+        elif mode and self.encoder_freeze_mode == "deep":
+            for name, child in self.nn["encoder"].named_children():
+                if name not in {"stem_0", "stem_1", "stages_0"}:
+                    child.eval()
         return self
+
+    def stem_extra_weight_norm(self) -> float | None:
+        stem0 = getattr(self.nn["encoder"], "stem_0", None)
+        if isinstance(stem0, RlumStem):
+            return float(stem0.extra_conv.weight.detach().float().norm().item())
+        return None
 
     def setup_caches(
         self,
@@ -528,13 +728,15 @@ class OrliModel(nn.Module):
         encoder_input: torch.Tensor,
         *,
         compute_mask: bool = False,
+        detach_mask_neck: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run ConvNeXtV2 + OrliHybridNeck once and optionally compute 1/2-res ink-alpha logits."""
+        enc_in = self.input_prep(encoder_input) if self.input_prep is not None else encoder_input
         if (self.baseline_frozen or self.encoder_frozen) and self.training:
             with torch.no_grad():
-                all_feats = self.nn["encoder"](encoder_input)
+                all_feats = self.nn["encoder"](enc_in)
         else:
-            all_feats = self.nn["encoder"](encoder_input)
+            all_feats = self.nn["encoder"](enc_in)
 
         neck_feats = all_feats[self._neck_feat_offset :]
         want_mask = bool(compute_mask and self.enable_ink_mask and "ink_mask_head" in self.nn)
@@ -557,7 +759,9 @@ class OrliModel(nn.Module):
         if want_mask:
             assert pyr is not None
             stage0 = all_feats[0]
-            mask_logits = self.nn["ink_mask_head"](encoder_input, stage0, pyr)
+            pyr_in = [p.detach() for p in pyr] if detach_mask_neck else pyr
+            prep_in = enc_in if self.input_prep is not None else None
+            mask_logits = self.nn["ink_mask_head"](encoder_input, stage0, pyr_in, precomputed_prep=prep_in)
         return mem, mask_logits
 
     def forward_encoder_embeddings(self, encoder_input: torch.Tensor) -> torch.Tensor:
@@ -584,11 +788,12 @@ class OrliModel(nn.Module):
         mask: torch.Tensor | None = None,
         input_pos: torch.Tensor | None = None,
         return_ink_mask: bool = False,
+        detach_mask_neck: bool = False,
     ) -> dict[str, torch.Tensor]:
         ink_mask_logits: torch.Tensor | None = None
         if encoder_input is not None:
             encoder_hidden_states, ink_mask_logits = self.forward_encoder_and_mask(
-                encoder_input, compute_mask=return_ink_mask
+                encoder_input, compute_mask=return_ink_mask, detach_mask_neck=detach_mask_neck
             )
 
         refiner_memory = (
@@ -804,12 +1009,19 @@ class OrliModel(nn.Module):
         image_size: tuple[int, int] | None = None,
         max_predicted_lines: int = 256,
         enable_ink_mask: bool | None = None,
+        encoder_input_mode: str | None = None,
+        mask_stem_mode: str | None = None,
         device: str | torch.device | None = None,
     ) -> "OrliModel":
         """Load from Kraken ``orli_base.safetensors`` or clean ``{model.safetensors, config.json}``.
 
         If ``enable_ink_mask=True`` is passed when loading a baseline-only checkpoint, the new
         ``ink_mask_head`` is initialized cleanly while 100% of baseline weights load strictly.
+        If ``encoder_input_mode="rlum9ch"`` is passed when loading a 3-channel checkpoint, the
+        pretrained RGB stem weights map verbatim into ``stem_0.rgb_conv`` and ``stem_0.extra_conv``
+        is zero-initialized for exact Step-0 parity.
+        If ``mask_stem_mode="rlum_ms"`` is passed when loading a legacy 32-ch mask checkpoint,
+        only the shape-mismatched detail stem / s2 fusion layers re-initialize cleanly.
         """
         p = Path(path)
         cfg_dict: dict[str, Any] = {}
@@ -832,16 +1044,53 @@ class OrliModel(nn.Module):
         state, meta = _inspect_safetensors(weights_path)
         cfg_dict.update({k: v for k, v in meta.items() if k not in cfg_dict or k == "anchors"})
         has_mask_weights = any(k.startswith("nn.ink_mask_head.") for k in state.keys())
+        has_rlum_stem = "nn.encoder.stem_0.rgb_conv.weight" in state
+        stem_w = state.get("nn.ink_mask_head.detail_stem.conv.0.weight")
+        ckpt_mask_stem_mode = (
+            "rlum_ms"
+            if (stem_w is not None and int(stem_w.shape[1]) == 12)
+            else str(cfg_dict.get("mask_stem_mode", "legacy"))
+        )
         if enable_ink_mask is not None:
             cfg_dict["enable_ink_mask"] = bool(enable_ink_mask)
         elif has_mask_weights:
             cfg_dict["enable_ink_mask"] = True
+        if encoder_input_mode is not None:
+            cfg_dict["encoder_input_mode"] = str(encoder_input_mode)
+        elif has_rlum_stem:
+            cfg_dict["encoder_input_mode"] = "rlum9ch"
+        if mask_stem_mode is not None:
+            cfg_dict["mask_stem_mode"] = str(mask_stem_mode)
+        else:
+            cfg_dict["mask_stem_mode"] = ckpt_mask_stem_mode
         if image_size is not None:
             cfg_dict["image_size"] = [int(image_size[0]), int(image_size[1])]
         cfg_dict["max_predicted_lines"] = int(max_predicted_lines)
 
         config = OrliConfig.from_dict(cfg_dict)
+        allow_new_rlum_stem = False
+        if config.encoder_input_mode == "rlum9ch" and not has_rlum_stem:
+            # Warm-start upgrade from 3-ch stem_0 -> RlumStem (exact Step-0 identity!)
+            if "nn.encoder.stem_0.weight" in state:
+                state["nn.encoder.stem_0.rgb_conv.weight"] = state.pop("nn.encoder.stem_0.weight")
+                if "nn.encoder.stem_0.bias" in state:
+                    state["nn.encoder.stem_0.rgb_conv.bias"] = state.pop("nn.encoder.stem_0.bias")
+                allow_new_rlum_stem = True
+
         model = cls(config, pretrained_backbone=False)
+        # Allow upgrading ink_mask_head stem mode (e.g., legacy 32ch -> rlum_ms 48ch) without shape crash
+        upgraded_mask_keys: set[str] = set()
+        if mask_stem_mode is not None and has_mask_weights and config.mask_stem_mode != ckpt_mask_stem_mode:
+            model_sd = model.state_dict()
+            for k in list(state.keys()):
+                if k.startswith("nn.ink_mask_head.") and k in model_sd and state[k].shape != model_sd[k].shape:
+                    state.pop(k)
+                    upgraded_mask_keys.add(k)
+            for k in list(state.keys()):
+                if k.startswith("nn.ink_mask_head.detail_stem."):
+                    state.pop(k, None)
+                    upgraded_mask_keys.add(k)
+
         missing, unexpected = model.load_state_dict(state, strict=False)
         # Allow freshly-initialized ink_mask_head when upgrading a baseline-only checkpoint
         allow_new_mask = bool(config.enable_ink_mask and not has_mask_weights)
@@ -850,6 +1099,8 @@ class OrliModel(nn.Module):
             for k in missing
             if not k.endswith("curve_anchors")
             and not (allow_new_mask and k.startswith("nn.ink_mask_head."))
+            and not (upgraded_mask_keys and (k in upgraded_mask_keys or k.startswith("nn.ink_mask_head.detail_stem.")))
+            and not (allow_new_rlum_stem and k == "nn.encoder.stem_0.extra_conv.weight")
         ]
         # Allow dropping ink_mask_head weights only if caller explicitly forced enable_ink_mask=False
         real_unexpected = [
@@ -875,14 +1126,16 @@ class OrliModel(nn.Module):
             for k, v in self.state_dict().items()
         }
         weights_path = out / filename
+        tmp_weights = out / f".{filename}.{os.getpid()}.tmp"
         save_safetensors(
             state,
-            str(weights_path),
+            str(tmp_weights),
             metadata={"orli_config": json.dumps(self.config.to_dict())},
         )
-        (out / "config.json").write_text(
-            json.dumps(self.config.to_dict(), indent=2), encoding="utf-8"
-        )
+        os.replace(tmp_weights, weights_path)
+        tmp_cfg = out / f".config.json.{os.getpid()}.tmp"
+        tmp_cfg.write_text(json.dumps(self.config.to_dict(), indent=2), encoding="utf-8")
+        os.replace(tmp_cfg, out / "config.json")
         return weights_path
 
 
@@ -934,35 +1187,62 @@ def compute_ink_mask_loss(
     alpha_logits: torch.Tensor,
     target_alpha: torch.Tensor,
     *,
+    distractor_mask: torch.Tensor | None = None,
     fg_weight: float = 4.0,
-    hard_neg_frac: float = 0.02,
+    hard_neg_frac: float = 0.01,
 ) -> dict[str, torch.Tensor]:
-    """Compute foreground-weighted BCE + Soft Dice + continuous L1 + OHEM hard-negative BCE.
+    """Compute foreground-weighted BCE + Soft Dice + stroke-weighted Charbonnier + halo-protected hard-neg loss.
 
     Runs in fp32 for numerical stability under bf16 autocast and handles pure-negative (all-zero)
-    pages cleanly (zero Dice NaN, strong bleed-through / ruling / surround false-positive suppression).
+    pages cleanly (zero Dice NaN, strong bleed-through / ruling / surround false-positive suppression
+    without eroding faint or antialiased foreground strokes).
     """
     logits = alpha_logits.float()
     target = target_alpha.float().clamp(0.0, 1.0)
     if target.shape[-2:] != logits.shape[-2:]:
         target = F.interpolate(target, size=logits.shape[-2:], mode="area")
 
-    # 1. Foreground-weighted BCE (gives 1+fg_weight*alpha weight to strokes, 1.0 to background)
+    # 1. Binary-floor foreground-weighted BCE so faint/thin strokes (alpha in [0.15, 0.5]) keep strong weight
     bce_map = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
-    w_map = 1.0 + float(fg_weight) * target
+    fg_ind = torch.maximum(target, (target >= 0.15).float() * 0.75)
+    w_map = 1.0 + float(fg_weight) * fg_ind
     bce_loss = (bce_map * w_map).sum() / w_map.sum().clamp_min(1.0)
 
-    # 2. Hard-negative OHEM BCE on the hardest 2% background pixels (bleed-through, ruled lines, desk clutter)
-    bg_mask = target < 0.02
-    bg_bce = bce_map[bg_mask]
-    if bg_bce.numel() > 0:
-        k_hard = max(1, int(round(bg_bce.numel() * float(hard_neg_frac))))
-        hard_neg_loss = torch.topk(bg_bce, k=k_hard, largest=True).values.mean()
+    probs = torch.sigmoid(logits)
+    # Binary 3x3 positive-ink safety halo: fully protects faint (alpha>=0.10) stroke edges from adjacent distractors
+    a_halo = F.max_pool2d((target >= 0.10).float(), kernel_size=3, stride=1, padding=1)
+
+    # 2. Halo-protected hard-negative penalty: prefer explicit distractor_mask when provided, else halo-protected OHEM
+    if distractor_mask is not None:
+        d_gt = distractor_mask.float().clamp(0.0, 1.0)
+        if d_gt.shape[-2:] != logits.shape[-2:]:
+            d_gt = F.interpolate(d_gt, size=logits.shape[-2:], mode="area")
+        neg_dist_mask = (d_gt * (1.0 - a_halo)).clamp(0.0, 1.0)
+        dist_sum = neg_dist_mask.sum()
+        if dist_sum > 1.0:
+            bce_zero = F.binary_cross_entropy_with_logits(logits, torch.zeros_like(logits), reduction="none")
+            dist_neg_loss = ((bce_zero + probs.pow(2)) * neg_dist_mask).sum() / dist_sum
+        else:
+            dist_neg_loss = bce_loss.new_zeros(())
+        # Add light halo-protected OHEM (1%) for non-annotated clutter (desk/thumb/shadows)
+        bg_mask = a_halo < 0.02
+        bg_bce = bce_map[bg_mask]
+        if bg_bce.numel() > 0:
+            k_hard = max(1, int(round(bg_bce.numel() * float(hard_neg_frac))))
+            ohem_loss = torch.topk(bg_bce, k=k_hard, largest=True).values.mean()
+        else:
+            ohem_loss = bce_loss.new_zeros(())
+        hard_neg_loss = 0.50 * dist_neg_loss + 0.15 * ohem_loss
     else:
-        hard_neg_loss = bce_loss.new_zeros(())
+        bg_mask = a_halo < 0.02
+        bg_bce = bce_map[bg_mask]
+        if bg_bce.numel() > 0:
+            k_hard = max(1, int(round(bg_bce.numel() * float(hard_neg_frac))))
+            hard_neg_loss = 0.35 * torch.topk(bg_bce, k=k_hard, largest=True).values.mean()
+        else:
+            hard_neg_loss = bce_loss.new_zeros(())
 
     # 3. Soft Dice on ink foreground (class-imbalance invariant for 0.6%-3% thin handwriting strokes)
-    probs = torch.sigmoid(logits)
     tgt_bin = (target >= 0.15).float()
     if float(tgt_bin.sum().detach().item()) > 0.5:
         inter = (probs * tgt_bin).sum(dim=(1, 2, 3))
@@ -972,10 +1252,11 @@ def compute_ink_mask_loss(
         # Pure-negative / bleed-only page: directly penalize any predicted foreground probability
         dice_loss = probs.mean() * 2.0
 
-    # 4. Calibrated continuous soft-alpha L1 loss (preserves smooth antialiased stroke necks for Viterbi)
-    l1_loss = F.l1_loss(probs, target)
+    # 4. Stroke-weighted Charbonnier L1 (preserves smooth antialiased stroke necks without background bias)
+    charb_map = torch.sqrt((probs - target).pow(2) + 1e-4) - 1e-2
+    l1_loss = (w_map * charb_map).sum() / w_map.sum().clamp_min(1.0)
 
-    total = bce_loss + 0.65 * dice_loss + 0.50 * l1_loss + 0.35 * hard_neg_loss
+    total = bce_loss + 0.65 * dice_loss + 0.50 * l1_loss + hard_neg_loss
     return {
         "mask_loss": total,
         "mask_bce": bce_loss,
@@ -990,6 +1271,7 @@ def compute_orli_loss(
     batch: dict[str, torch.Tensor],
     *,
     mask_loss_weight: float = 0.0,
+    detach_mask_neck: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Parallel teacher-forced ORLI training/validation loss (+ optional auxiliary ink-mask loss)."""
     want_mask = bool(
@@ -1035,6 +1317,7 @@ def compute_orli_loss(
         encoder_input=batch["image"],
         target_anchor_idx=full_anchor_idx,
         return_ink_mask=want_mask,
+        detach_mask_neck=detach_mask_neck,
     )
 
     num_cls = int(logits["tokens"].shape[-1])
@@ -1097,7 +1380,11 @@ def compute_orli_loss(
         "anchor_loss": anchor_loss,
     }
     if want_mask and "ink_mask_logits" in logits:
-        ml = compute_ink_mask_loss(logits["ink_mask_logits"], batch["ink_alpha"])
+        ml = compute_ink_mask_loss(
+            logits["ink_mask_logits"],
+            batch["ink_alpha"],
+            distractor_mask=batch.get("distractor_mask"),
+        )
         out_dict["mask_loss"] = ml["mask_loss"]
         out_dict["mask_bce"] = ml["mask_bce"]
         out_dict["mask_dice"] = ml["mask_dice"]
