@@ -47,16 +47,32 @@ DEFAULT_RUNS_DIR = Path(__file__).resolve().parent / "runs"
 
 # Available ORLI checkpoints for donated-sample evaluation & unlabeled line cutouts
 DONATED_MODEL_SPECS: dict[str, dict[str, Any]] = {
+    "v6_final": {
+        "label": "ORLI v6 · Calibrated R_lum + Multi-Scale Cutout · Final Step 1500 (Overall 99.4% · Heb 100.0% · Bleed 100% 0 FP · Mask F1 91.7%)",
+        "path": DEFAULT_RUNS_DIR / "orli-v6-calibrated-1500" / "checkpoints" / "latest.safetensors",
+    },
+    "v6_best_mask": {
+        "label": "ORLI v6 · Calibrated R_lum + Multi-Scale Cutout · Best Mask Step 1300 (Mask F1 92.6% / IoU 86.3% · Overall 98.9% · Bleed 0 FP)",
+        "path": DEFAULT_RUNS_DIR / "orli-v6-calibrated-1500" / "checkpoints" / "best_mask.safetensors",
+    },
+    "v6_best_overall": {
+        "label": "ORLI v6 · Calibrated R_lum + Multi-Scale Cutout · Best Overall Step 1000 (Overall 99.43% · Heb 100.0% · Layout 97.7% · Bleed 0 FP)",
+        "path": DEFAULT_RUNS_DIR / "orli-v6-calibrated-1500" / "checkpoints" / "best.safetensors",
+    },
+    "v5_final": {
+        "label": "ORLI v5 · R_lum + Multi-Scale Cutout · Final Step 1500 (Overall 97.9% · Mask F1 91.6% · Bleed 0 FP)",
+        "path": DEFAULT_RUNS_DIR / "orli-v5-rlum-ms-1500" / "checkpoints" / "latest.safetensors",
+    },
     "snapir_layout_best": {
-        "label": "ORLI Snapir · Layout and lists · Best layout",
+        "label": "ORLI v3 · Layout and lists · Best layout",
         "path": DEFAULT_RUNS_DIR / "20261216_orli_lists_gutter" / "checkpoints" / "best_layout.safetensors",
     },
     "snapir_overall_best": {
-        "label": "ORLI Snapir · Layout and lists · Best overall (step 500)",
+        "label": "ORLI v3 · Layout and lists · Best overall (step 500)",
         "path": DEFAULT_RUNS_DIR / "20261216_orli_lists_gutter" / "checkpoints" / "best.safetensors",
     },
     "snapir_final": {
-        "label": "ORLI Snapir · Layout and lists · Final (step 1000)",
+        "label": "ORLI v3 · Layout and lists · Final (step 1000)",
         "path": DEFAULT_RUNS_DIR / "20261216_orli_lists_gutter" / "checkpoints" / "latest.safetensors",
     },
     "v2_cutout_best": {
@@ -80,6 +96,15 @@ DONATED_MODEL_SPECS: dict[str, dict[str, Any]] = {
         "path": DEFAULT_PRETRAINED_PATH,
     },
 }
+
+
+def default_donated_model_key() -> str:
+    """Return the newest locally available ORLI checkpoint key (preferring v6)."""
+    for key in ("v6_final", "v6_best_mask", "v6_best_overall", "v5_final", "v2_cutout_best", "orli_base"):
+        spec = DONATED_MODEL_SPECS.get(key)
+        if spec and Path(spec["path"]).is_file():
+            return key
+    return "v6_final"
 
 _PIPELINE_CACHE: dict[str, OrliPipeline] = {}
 _HEB_FONT_BYTES: bytes | None = None

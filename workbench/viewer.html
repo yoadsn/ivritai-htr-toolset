@@ -1776,7 +1776,7 @@
         <button type="button" :class="{active: archModelKey==='pipeline'}" @click="switchArchModel('pipeline')">Strategy 2 Pipeline (Stage 1 → Stage 2)</button>
         <button type="button" :class="{active: archModelKey==='stage1'}" @click="switchArchModel('stage1')">Stage 1 · InkRegionDetector (ConvNeXt-Tiny FPN)</button>
         <button type="button" :class="{active: archModelKey==='stage2'}" @click="switchArchModel('stage2')">Stage 2 · InkSep-UNet (Local 9-ch R_lum)</button>
-        <button type="button" :class="{active: archModelKey==='orli'}" @click="switchArchModel('orli')">ORLI v4 · R_lum + Cutout Head (Baselines + α_ink + Viterbi)</button>
+        <button type="button" :class="{active: archModelKey==='orli'}" @click="switchArchModel('orli')">ORLI v6 · R_lum + Multi-Scale Cutout Head (Baselines + α_ink + Viterbi)</button>
       </div>
       <div style="display:flex;align-items:center;gap:8px">
         <span style="font-size:12px;color:var(--muted)">Inspect shapes for size:</span>
@@ -1819,14 +1819,14 @@
     <!-- Visual Interactive Architecture Diagram -->
     <div class="card">
       <div class="section-title">
-        <span x-text="archModelKey === 'orli' ? 'ORLI v4 · Base ORLI + Added R_lum Front-End & Cutout Head (Click Any Module)' : (archModelKey === 'pipeline' ? 'Strategy 2 End-to-End Pipeline Flow (Click Any Stage)' : (archModelKey === 'stage1' ? 'Stage 1 Whole-Image InkRegionDetector (Click Any Module)' : 'Stage 2 Local InkSep-UNet Dataflow (Click Any Module)'))"></span>
+        <span x-text="archModelKey === 'orli' ? 'ORLI v6 · Base ORLI + 9-ch R_lum Front-End & Multi-Scale rlum_ms Cutout Head (Click Any Module)' : (archModelKey === 'pipeline' ? 'Strategy 2 End-to-End Pipeline Flow (Click Any Stage)' : (archModelKey === 'stage1' ? 'Stage 1 Whole-Image InkRegionDetector (Click Any Module)' : 'Stage 2 Local InkSep-UNet Dataflow (Click Any Module)'))"></span>
         <div style="display:flex;flex-wrap:wrap;gap:10px;font-weight:500;text-transform:none;letter-spacing:0">
           <span><span class="dot" style="background:#146b56"></span> Encoder / Skip</span>
           <span><span class="dot" style="background:#d97706"></span> Gate / ROI</span>
           <span><span class="dot" style="background:#7c3aed"></span> Global Context</span>
           <span><span class="dot" style="background:#2563eb"></span> Decoder</span>
           <span><span class="dot" style="background:#be185d"></span> Outputs</span>
-          <span x-show="archModelKey==='orli'" style="color:#c2410c;font-weight:700"><span class="dot" style="background:#ea580c"></span> + Added to Base ORLI (v4 R_lum + Cutout)</span>
+          <span x-show="archModelKey==='orli'" style="color:#c2410c;font-weight:700"><span class="dot" style="background:#ea580c"></span> + Added to Base ORLI (v6 R_lum + rlum_ms Cutout)</span>
         </div>
       </div>
 
@@ -4580,7 +4580,7 @@ function inkSepApp() {
     // ===== Donated HTR Two-Signal GT Alignment state =====
     donDir: '',
     donModels: [],
-    donModelKey: 'v2_cutout_best',
+    donModelKey: 'v6_final',
     donSummary: null,
     donSamples: [],
     donListLoading: false,
@@ -4780,7 +4780,7 @@ function inkSepApp() {
 
     // ===== Unlabeled Image -> Line Cutouts (Manual Tagging Basis) state =====
     cutModels: [],
-    cutModelKey: 'v2_cutout_best',
+    cutModelKey: 'v6_final',
     cutDevice: '',
     cutWildSamples: [],
     cutDonatedSamples: [],
@@ -6715,11 +6715,11 @@ function inkSepApp() {
         bgZone = `<g>
           <rect x="8" y="86" width="234" height="118" rx="10"
                 fill="#fff7ed" fill-opacity="0.62" stroke="#ea580c" stroke-width="1.5" stroke-dasharray="6 4"/>
-          <text x="16" y="101" fill="#c2410c" font-size="9.5" font-weight="800" letter-spacing="0.04em">+ ADDED (v4)</text>
+          <text x="16" y="101" fill="#c2410c" font-size="9.5" font-weight="800" letter-spacing="0.04em">+ ADDED (v4–v6)</text>
           <text x="140" y="101" fill="#c2410c" font-size="9.5" font-weight="800" letter-spacing="0.03em">9-CH R_LUM · +9.2K</text>
           <path d="M 8,496 L 544,496 L 544,646 L 798,646 L 798,762 L 266,762 L 266,634 L 8,634 Z"
                 fill="#fff7ed" fill-opacity="0.62" stroke="#ea580c" stroke-width="1.5" stroke-dasharray="6 4"/>
-          <text x="18" y="514" fill="#c2410c" font-size="10.5" font-weight="800" letter-spacing="0.05em">+ ADDED FOR CUTOUT DETECTION · REPLACES INKSEP (+633K PARAMS · +0.42%)</text>
+          <text x="18" y="514" fill="#c2410c" font-size="10.5" font-weight="800" letter-spacing="0.05em">+ ADDED CUTOUT HEAD (rlum_ms 12→48 CH) · REPLACES INKSEP (+658K PARAMS · +0.44%)</text>
         </g>`;
       }
 

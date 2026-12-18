@@ -806,13 +806,13 @@ def _arch_stage1_model() -> InkRegionDetector:
 
 
 def describe_orli_architecture(input_h: int = 1920, input_w: int = 1440) -> dict:
-    """Return an interactive graph spec for ORLI v4 (Base ORLI + Added R_lum Front-End + Cutout Head).
+    """Return an interactive graph spec for ORLI v6 (Base ORLI + 9-ch R_lum Front-End + Multi-Scale Cutout Head).
 
     Includes the untouched base ORLI modules (148.59M params) plus both sets of additions
     clearly flagged with ``added_cutout=True``:
-      1. v4 shadow-flattening front-end: OrliEncoderInputPrep + split RlumStem (+9.2K params)
-      2. Single-pass cutout detection head: LocalLogContrastStem + InkMaskFPNHead (+633K params)
-         + CC-Aware Viterbi Seam Carver
+      1. Shadow-flattening front-end: OrliEncoderInputPrep + split RlumStem (+9.2K params)
+      2. Single-pass multi-scale cutout head: rlum_ms LocalLogContrastStem (12->48 ch) + InkMaskFPNHead
+         (+658K params, binary-halo distractor loss) + CC-Aware Viterbi Seam Carver
     """
     h = max(256, min(2048, (int(input_h) // 32) * 32))
     w = max(256, min(2048, (int(input_w) // 32) * 32))
@@ -829,15 +829,15 @@ def describe_orli_architecture(input_h: int = 1920, input_w: int = 1440) -> dict
 
     base_params = 148_585_817
     rlum_extra_params = 9_216
-    cutout_stem_params = 11_936
-    cutout_fpn_params = 621_345
+    cutout_stem_params = 26_112
+    cutout_fpn_params = 631_585
     try:
         import torch.nn as _nn
         from orli_ft.model import InkMaskFPNHead, RlumStem
 
         _s = RlumStem(_nn.Conv2d(3, 96, kernel_size=4, stride=4), extra_channels=6)
         rlum_extra_params = sum(p.numel() for p in _s.extra_conv.parameters())
-        _m = InkMaskFPNHead(neck_dim=256, num_neck_levels=3, stage0_dim=96)
+        _m = InkMaskFPNHead(neck_dim=256, num_neck_levels=3, stage0_dim=96, stem_mode="rlum_ms")
         cutout_stem_params = sum(p.numel() for p in _m.detail_stem.parameters())
         cutout_fpn_params = sum(p.numel() for p in _m.parameters()) - cutout_stem_params
     except Exception:
@@ -1089,23 +1089,23 @@ def describe_orli_architecture(input_h: int = 1920, input_w: int = 1440) -> dict
         },
         {
             "id": "orli_cutout_stem",
-            "name": "LocalLogContrast Detail Stem (1/2 Res · ADDED for Cutout)",
-            "short": "LocalLogContrast Stem",
-            "kind": "Added · Cutout",
+            "name": "LocalLogContrast rlum_ms Stem (12→48 ch · 1/2 Res · ADDED for Cutout)",
+            "short": "rlum_ms Stem (12→48)",
+            "kind": "Added · v5/v6",
             "added_cutout": True,
-            "added_badge": "+ ADDED · CUTOUT",
+            "added_badge": "+ ADDED · v5/v6",
             "stage": "cutout",
             "scale": "1/2",
-            "in_shape": f"[B, 3, {h}, {w}]",
-            "out_shape": f"[B, 32, {h2}, {w2}]",
+            "in_shape": f"[B, 3, {h}, {w}] + enc R_lum",
+            "out_shape": f"[B, 48, {h2}, {w2}]",
             "params": cutout_stem_params,
-            "role": "ADDED ON TOP OF ORLI: Computes Beer-Lambert local stroke contrast (ΔI) and shadow-canceling luminance reflectance (R_lum) directly from the input image, preserving sharp 1/2-res stroke edges for ascenders (ל), descenders (ן, ק, ץ), and narrow inter-line gutters.",
+            "role": "ADDED ON TOP OF ORLI (upgraded in v5/v6): Multi-scale 12-channel detail stem reusing the encoder's wide shadow-flattening R_lum (G₈₀) and stroke ΔI (G₁₈) while adding a crisp micro-edge ΔI (G₅) cue to separate faint pencil nibs from diffused paper bleed-through.",
             "ops": [
-                "Un-normalize ImageNet tensor back to RGB ∈ [0, 1]",
-                "9-ch perceptual cues: RGB (3) + ΔI = log(G₁₀(x)+ε)−log(x+ε) (3) + R_lum = x/(G₄₀(L)+0.04) (3)",
-                f"Conv 3×3 stride-2 (9→32) + GroupNorm + GELU + Conv 3×3 (32→32) → [B, 32, {h2}, {w2}]",
+                "12-ch perceptual cues: RGB (3) + micro-edge ΔI(G₅) (3) + stroke ΔI(G₁₈) (3) + shared shadow-canceling R_lum(G₈₀) (3)",
+                f"Conv 3×3 stride-2 (12→48) + GroupNorm + GELU + Conv 3×3 (48→48) → [B, 48, {h2}, {w2}]",
+                "Zero duplicate wide blur: shares OrliEncoderInputPrep's cached G₈₀ R_lum & G₁₈ ΔI tensors",
             ],
-            "why": "ConvNeXtV2's 4×4 patchify stem starts at stride 4 (480×360), which can blur narrow 1–2px inter-row gutters. This ultra-lightweight 11.9K-param stride-2 branch recovers 960×720 local stroke sharpness without running a separate InkSep backbone.",
+            "why": "ConvNeXtV2's 4×4 patchify stem starts at stride 4 (480×360), blurring 1–2px inter-row gutters and faint strokes. The 26.1K-param 12→48 ch rlum_ms stem preserves razor-sharp 960×720 nib edges (lifting Mask IoU from 80.0% in v4 to 86.3% in v6) without a separate InkSep backbone.",
         },
         {
             "id": "orli_cutout_fpn",
@@ -1119,14 +1119,14 @@ def describe_orli_architecture(input_h: int = 1920, input_w: int = 1440) -> dict
             "in_shape": f"Neck(1/8..1/32) + S0(1/4) + Stem(1/2)",
             "out_shape": f"α_ink [B, 1, {h2}, {w2}]",
             "params": cutout_fpn_params,
-            "role": "ADDED ON TOP OF ORLI: Top-down FPN decoder that merges ORLI v2's bleed- & ruling-aware HybridNeck semantics with ConvNeXtV2 Stage 0 (1/4) and LocalLogContrast (1/2) to predict a clean foreground ink-alpha map in the same single forward pass.",
+            "role": "ADDED ON TOP OF ORLI: Top-down FPN decoder merging HybridNeck semantics with ConvNeXtV2 Stage 0 (1/4) and rlum_ms (1/2, 48 ch) to predict foreground α_ink in the same forward pass. Trained in v5/v6 with binary 3×3 ink-halo protected distractor loss, faint-ink/shadow rebalance, and human-calibrated bleed physics.",
             "ops": [
                 f"Project & fuse OrliHybridNeck pyramid (1/8, 1/16, 1/32 · 256→96 ch) at [B, 96, {h8}, {w8}]",
                 f"Upsample 2× + concat Stage 0 tap (96→64 ch) + Residual 3×3 GN-GELU block → [B, 96, {h4}, {w4}]",
-                f"Upsample 2× + concat LocalLogContrast stem (32 ch) + 2× 3×3 refinement → Conv 1×1 → α_ink [B, 1, {h2}, {w2}]",
-                "v4 joint training uses --detach-mask-neck: detaches HybridNeck pyramid gradients while keeping Stage 0 attached to supervise RlumStem",
+                f"Upsample 2× + concat rlum_ms stem (48 ch) + 2× 3×3 refinement → Conv 1×1 → α_ink [B, 1, {h2}, {w2}]",
+                "v6 training: --detach-mask-neck + 3×3 binary-halo distractor penalty + 16× empty-page cls_loss floor + calibrated non-uniform bleed",
             ],
-            "why": "Replaces standalone InkSep Stage 1+2 in deployment using only +633K params (+0.42% of ORLI). Detaching neck gradients during joint training prevents fresh mask-head noise from drifting baseline features while letting Stage 0 teach v4's R_lum stem.",
+            "why": "Replaces standalone InkSep Stage 1+2 using only +658K params (+0.44% of ORLI). Binary 3×3 halo protection prevents adjacent bleed/rulings from eroding faint strokes, while the 16× empty-page cls_loss floor eliminates premature BOS→EOS collapse.",
         },
         {
             "id": "orli_cutout_viterbi",
@@ -1182,10 +1182,10 @@ def describe_orli_architecture(input_h: int = 1920, input_w: int = 1440) -> dict
 
     return {
         "model_key": "orli",
-        "name": "ORLI v4 · Added 9-ch R_lum Front-End + Cutout Detection Head",
+        "name": "ORLI v6 · 9-ch R_lum Front-End + Multi-Scale Cutout Head (rlum_ms)",
         "subtitle": (
-            f"Base ORLI ({base_params:,}) + v4 R_lum Stem (+{rlum_extra_params:,}) + "
-            f"Cutout FPN (+{cutout_total_params:,}) = +{added_total_params:,} (+{100.0 * added_total_params / base_params:.2f}%)"
+            f"Base ORLI ({base_params:,}) + R_lum Stem (+{rlum_extra_params:,}) + "
+            f"rlum_ms Cutout FPN (+{cutout_total_params:,}) = +{added_total_params:,} (+{100.0 * added_total_params / base_params:.2f}%)"
         ),
         "input_h": h,
         "input_w": w,
@@ -2614,7 +2614,7 @@ _LINE_CUTOUT_CACHE_MAX = 12
 
 def list_line_cutout_sources() -> dict[str, Any]:
     """List available ORLI models + unlabeled sample images (in-the-wild & donated raw photos)."""
-    from orli_ft.donated_align import DEFAULT_DONATED_DIR, DONATED_MODEL_SPECS
+    from orli_ft.donated_align import DEFAULT_DONATED_DIR, DONATED_MODEL_SPECS, default_donated_model_key
     from orli_ft.model import pick_device
 
     models = [
@@ -2644,7 +2644,7 @@ def list_line_cutout_sources() -> dict[str, Any]:
             )
     return {
         "device": str(pick_device("auto")),
-        "default_model": "v2_cutout_best",
+        "default_model": default_donated_model_key(),
         "models": models,
         "wild_samples": wild_samples,
         "donated_samples": donated_samples,
@@ -2654,7 +2654,7 @@ def list_line_cutout_sources() -> dict[str, Any]:
 def run_line_cutouts_request(payload: dict[str, Any]) -> dict[str, Any]:
     """Run the unified ``OrliPipeline.extract_cutouts`` (no page/areas/labels) on any image."""
     import math as _math
-    from orli_ft.donated_align import DEFAULT_DONATED_DIR, get_orli_pipeline
+    from orli_ft.donated_align import DEFAULT_DONATED_DIR, default_donated_model_key, get_orli_pipeline
     from orli_ft.pipeline import (
         apply_rotation,
         build_unlabeled_cutouts_from_predictions,
@@ -2662,7 +2662,7 @@ def run_line_cutouts_request(payload: dict[str, Any]) -> dict[str, Any]:
         load_image,
     )
 
-    model_key = str(payload.get("model_key") or "v2_cutout_best")
+    model_key = str(payload.get("model_key") or default_donated_model_key())
     poly_mode = str(payload.get("poly_mode") or "auto")
     crop_style = str(payload.get("crop_style") or "dimmed")
     if crop_style not in ("dimmed", "clean_white", "raw_bbox"):
@@ -2883,9 +2883,9 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/line_cutouts/sources":
                 return self.respond(200, list_line_cutout_sources(), "application/json; charset=utf-8")
             if url.path == "/api/donated_align":
-                from orli_ft.donated_align import DEFAULT_DONATED_DIR, list_donated_samples
+                from orli_ft.donated_align import DEFAULT_DONATED_DIR, default_donated_model_key, list_donated_samples
 
-                model_key = q.get("model", ["v2_cutout_best"])[0]
+                model_key = q.get("model", [default_donated_model_key()])[0]
                 custom_d = q.get("dir", [""])[0].strip()
                 ddir = Path(custom_d).expanduser() if custom_d else DEFAULT_DONATED_DIR
                 return self.respond(
@@ -2897,10 +2897,10 @@ class Handler(BaseHTTPRequestHandler):
                     "application/json; charset=utf-8",
                 )
             if url.path.startswith("/api/donated_align/"):
-                from orli_ft.donated_align import DEFAULT_DONATED_DIR, build_donated_sample_payload
+                from orli_ft.donated_align import DEFAULT_DONATED_DIR, build_donated_sample_payload, default_donated_model_key
 
                 uid = unquote(url.path[len("/api/donated_align/") :].strip("/"))
-                model_key = q.get("model", ["v2_cutout_best"])[0]
+                model_key = q.get("model", [default_donated_model_key()])[0]
                 mode = q.get("mode", ["auto"])[0]
                 poly_mode = q.get("poly_mode", ["auto"])[0]
                 rot_raw = q.get("rot", ["auto"])[0]
