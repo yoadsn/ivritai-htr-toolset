@@ -1217,6 +1217,8 @@ class OrliPipeline:
             "eval_dtype": str(self.eval_dtype).replace("torch.", ""),
             "image_size": list(self.image_size),
             "enable_ink_mask": self.has_ink_mask,
+            "encoder_input_mode": str(self.model.config.encoder_input_mode),
+            "mask_stem_mode": str(self.model.config.mask_stem_mode),
             "schemas": [SCHEMA_ALIGNED, SCHEMA_CUTOUTS],
         }
         if self.device.type == "cuda" and torch.cuda.is_available():

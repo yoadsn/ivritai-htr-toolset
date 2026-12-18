@@ -180,8 +180,7 @@ def sample_orli_synth_config(
         bleed = "heavy" if (heavy_bleed_ratio > 0.0 and float(rng.random()) < max(0.45, heavy_bleed_ratio)) else "auto"
     else:
         marginalia = "on" if (marginalia_ratio > 0.0 and float(rng.random()) < marginalia_ratio) else "off"
-        is_dig = (domain == "digital_notes") or (composition == "digital_screen")
-        bleed = "heavy" if ((not is_dig) and heavy_bleed_ratio > 0.0 and float(rng.random()) < heavy_bleed_ratio) else "auto"
+        bleed = "auto"
 
     layout = "off"
     ruling = "auto"
@@ -193,12 +192,16 @@ def sample_orli_synth_config(
         stroke_scale = "fine" if layout == "alternating" else "medium"
         ruling = str(rng.choice(["ruled", "blank", "grid"], p=[0.6, 0.3, 0.1]))
 
-    # Explicitly preserve faint-pencil / graphite coverage across spreads and layouts so heavy bleed
-    # training does not teach a luminance shortcut that suppresses real low-contrast handwriting.
+    # Partition non-digital positive pages cleanly into faint-ink vs dark/normal ink so faint_ink_ratio
+    # does not silently cut heavy_bleed_ratio below the requested budget.
     is_dig_final = (domain == "digital_notes") or (composition == "digital_screen")
-    if faint_ink_ratio > 0.0 and domain != "pure_negative" and (not is_dig_final) and float(rng.random()) < faint_ink_ratio:
-        pen = str(rng.choice(["faint_pencil", "graphite"], p=[0.65, 0.35]))
-        bleed = "off" if float(rng.random()) < 0.70 else "light"
+    if domain != "pure_negative" and (not is_dig_final):
+        if faint_ink_ratio > 0.0 and float(rng.random()) < faint_ink_ratio:
+            pen = str(rng.choice(["faint_pencil", "graphite"], p=[0.65, 0.35]))
+            bleed = "off" if float(rng.random()) < 0.70 else "light"
+        elif heavy_bleed_ratio > 0.0:
+            eff_p = min(0.95, heavy_bleed_ratio / max(0.05, 1.0 - max(0.0, faint_ink_ratio)))
+            bleed = "heavy" if float(rng.random()) < eff_p else "auto"
 
     return SynthConfig(
         layout=layout,
@@ -466,7 +469,7 @@ VAL_ORLI_MARGINALIA_SPECS: list[dict[str, Any]] = [
     },
 ]
 
-# Fixed 3-page holdout synthetic bleed-through validation suite (tracked separately from the 12 core
+# Fixed 4-page holdout synthetic bleed-through validation suite (tracked separately from the 12 core
 # and 3 marginalia pages so core metrics stay 100% apples-to-apples comparable across runs).
 VAL_ORLI_BLEED_SPECS: list[dict[str, Any]] = [
     {
@@ -480,6 +483,12 @@ VAL_ORLI_BLEED_SPECS: list[dict[str, Any]] = [
         "label": "Bleed · Sparse Note + Verso & Footer",
         "group": "bleed",
         "cfg": dict(seed=7306, size=512, domain="hebrew_hand", composition="sparse_partial", ruling="ruled", bleed="heavy", curl="mild", page_3d="off", texture_split="holdout", return_baselines=True),
+    },
+    {
+        "id": "bleed_crisp_list_gaps",
+        "label": "Bleed · Crisp Dark-Ink List + Same-Grid Verso",
+        "group": "bleed",
+        "cfg": dict(seed=7308, size=512, domain="hebrew_hand", layout="prose_list", composition="full_dense", ruling="ruled", bleed="heavy", curl="off", page_3d="off", texture_split="holdout", return_baselines=True),
     },
     {
         "id": "bleed_pure_neg",

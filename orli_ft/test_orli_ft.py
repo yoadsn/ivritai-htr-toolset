@@ -224,6 +224,26 @@ class TestOrliSynthBaselines(unittest.TestCase):
         c_f = np.max(diff_f, axis=-1)[dist_f > 0.5]
         self.assertLess(float(np.median(c_f)), 0.10)
 
+        # Dark-ink pages (fg_contrast >= 0.34) produce crisp, realistic spiral-notebook verso bleed
+        # with clearly visible contrast (24-44% of fg) and sharp edges (not exclusively blurry mush).
+        sharpnesses = []
+        for s in range(7400, 7410):
+            rng_d = np.random.default_rng(s)
+            abs_d, dist_d = _render_heavy_bleed_layer(
+                rng_d, H, W, line_ys, 36.0, 2.0, "fine", "hebrew_hand", R_base,
+                fg_contrast=0.48, is_pure_negative=False,
+            )
+            R_d = R_base * np.exp(-abs_d)
+            lum_d = 0.299 * R_d[..., 0] + 0.587 * R_d[..., 1] + 0.114 * R_d[..., 2]
+            gy, gx = np.gradient(lum_d)
+            c_d = np.max(np.power(R_base, 1.0 / 2.2) - np.power(R_d, 1.0 / 2.2), axis=-1)
+            m = dist_d > 0.5
+            if m.sum() > 50:
+                c95 = float(np.percentile(c_d[m], 95))
+                g95 = float(np.percentile(np.hypot(gx, gy)[m], 95))
+                sharpnesses.append(g95 / max(c95, 1e-4))
+        self.assertGreater(max(sharpnesses), 0.35)
+
     def test_heb_printed_scan_bottom_line_not_fragmented(self) -> None:
         from orli_ft.data import VAL_ORLI_SPECS
 
@@ -354,22 +374,37 @@ class TestOrliSynthBaselines(unittest.TestCase):
             self.assertGreater(len(s["baselines_px"]), 4)
 
     def test_heavy_bleed_generation_and_val_suite(self) -> None:
-        from orli_ft.data import build_orli_bleed_val_samples
+        from orli_ft.data import build_orli_bleed_val_samples, sample_orli_synth_config
 
         bvals = build_orli_bleed_val_samples(image_size=(640, 480))
-        self.assertEqual(len(bvals), 3)
+        self.assertEqual(len(bvals), 4)
         by_id = {s["id"]: s for s in bvals}
         self.assertIn("bleed_short_rtl_list", by_id)
         self.assertIn("bleed_sparse_note", by_id)
+        self.assertIn("bleed_crisp_list_gaps", by_id)
         self.assertIn("bleed_pure_neg", by_id)
         # Short RTL list + same-row verso bleed must keep short foreground baselines (not extended full-width)
         short_bls = by_id["bleed_short_rtl_list"]["baselines_px"]
         self.assertGreaterEqual(len(short_bls), 6)
         short_widths = [bl[-1][0] - bl[0][0] for bl in short_bls]
         self.assertLess(float(sum(short_widths) / len(short_widths)), 350.0)
+        # Crisp list+gaps bleed val page must have foreground baselines and non-empty ink alpha
+        crisp_s = by_id["bleed_crisp_list_gaps"]
+        self.assertGreaterEqual(len(crisp_s["baselines_px"]), 6)
+        self.assertGreater(float(crisp_s["ink_alpha"].mean()), 0.005)
         # Pure-negative verso bleed page must have strictly 0 GT baselines
         self.assertEqual(len(by_id["bleed_pure_neg"]["baselines_px"]), 0)
         self.assertEqual(by_id["bleed_pure_neg"]["tokens"].shape, (2, 4))
+        # Verify faint_ink_ratio does not silently cut heavy_bleed_ratio below requested budget
+        import numpy as np
+        rng = np.random.default_rng(1234)
+        cfgs = [
+            sample_orli_synth_config(rng, heavy_bleed_ratio=0.32, faint_ink_ratio=0.12, layout_ratio=0.24)
+            for _ in range(400)
+        ]
+        non_dig = [c for c in cfgs if c.domain not in ("pure_negative", "digital_notes") and c.composition != "digital_screen"]
+        heavy_frac = sum(1 for c in non_dig if c.bleed == "heavy") / float(len(non_dig))
+        self.assertGreater(heavy_frac, 0.26)
 
 
 class TestOrliModelAndTrainingStep(unittest.TestCase):
@@ -718,6 +753,7 @@ class TestOrliPipelinePackageAndServer(unittest.TestCase):
         import json
         import tempfile
         import threading
+        import urllib.error
         import urllib.request
         import numpy as np
         from PIL import Image
@@ -775,19 +811,24 @@ class TestOrliPipelinePackageAndServer(unittest.TestCase):
             self.assertTrue(res["lines"][0]["crop_url"].startswith("data:image/jpeg;base64,"))
             self.assertIn("ink_mask", res["images"])
 
-        # 4. Package a tiny pico+mask model into bf16 artifact, load via OrliPipeline, and test HTTP server
+        # 4. Package a tiny pico+v6 (rlum9ch + rlum_ms) model into bf16 artifact, load via OrliPipeline, and test HTTP server + Bearer auth
         cfg = OrliConfig(
             model_variant="pico",
             image_size=(640, 480),
             max_predicted_lines=16,
             enable_ink_mask=True,
+            encoder_input_mode="rlum9ch",
+            mask_stem_mode="rlum_ms",
         )
         m = OrliModel(cfg, pretrained_backbone=False)
         with tempfile.TemporaryDirectory() as tmp:
-            raw_ckpt = m.save_pretrained(Path(tmp) / "raw", filename="best_mask.safetensors")
+            raw_ckpt = m.save_pretrained(Path(tmp) / "raw", filename="best.safetensors")
             art_dir = Path(tmp) / "artifact"
             manifest = package_artifact(raw_ckpt, art_dir, dtype="bf16", image_size=(640, 480))
             self.assertEqual(manifest["weight_dtype"], "bfloat16")
+            self.assertEqual(manifest["encoder_input_mode"], "rlum9ch")
+            self.assertEqual(manifest["mask_stem_mode"], "rlum_ms")
+            self.assertGreater(manifest["rlum_extra_params"], 0)
             manifest_again = package_artifact(raw_ckpt, art_dir, dtype="bf16", image_size=(640, 480))
             self.assertEqual(manifest["weights_sha256"], manifest_again["weights_sha256"])
             self.assertTrue((art_dir / "model.safetensors").is_file())
@@ -802,26 +843,59 @@ class TestOrliPipelinePackageAndServer(unittest.TestCase):
             w_ms = pipe.warmup()
             self.assertGreaterEqual(w_ms, 0.0)
 
-            srv = create_server(pipe, host="127.0.0.1", port=0)
+            test_key = "orli_test_bearer_key_12345"
+            srv = create_server(pipe, host="127.0.0.1", port=0, api_key=test_key)
             port = srv.server_address[1]
             th = threading.Thread(target=srv.serve_forever, daemon=True)
             th.start()
             try:
-                # GET /health
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health") as r:
-                    health = json.loads(r.read())
-                self.assertEqual(health["status"], "ok")
-                self.assertTrue(health["enable_ink_mask"])
+                # GET /health & /ready stay unauthenticated for Cloud Run probes
+                for probe in ("/health", "/ready"):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}{probe}") as r:
+                        health = json.loads(r.read())
+                    self.assertEqual(health["status"], "ok")
+                    self.assertTrue(health["enable_ink_mask"])
+                    self.assertEqual(health["encoder_input_mode"], "rlum9ch")
+                    self.assertEqual(health["mask_stem_mode"], "rlum_ms")
+                    self.assertTrue(health["auth_required"])
+
+                # OPTIONS preflight stays unauthenticated
+                req_opt = urllib.request.Request(f"http://127.0.0.1:{port}/v1/cutouts", method="OPTIONS")
+                with urllib.request.urlopen(req_opt) as r:
+                    self.assertEqual(r.status, 204)
 
                 buf = io.BytesIO()
                 im_syn.save(buf, format="JPEG", quality=85)
                 img_b64 = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+                cutouts_payload = json.dumps({"image_base64": img_b64, "crop_style": "clean_white", "max_lines": 4}).encode("utf-8")
 
-                # POST /v1/cutouts
+                # Missing / wrong / non-Bearer Authorization headers must return 401
+                for bad_headers in (
+                    {"Content-Type": "application/json"},
+                    {"Content-Type": "application/json", "Authorization": "Bearer wrong-token"},
+                    {"Content-Type": "application/json", "Authorization": f"Basic {test_key}"},
+                ):
+                    req_unauth = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/v1/cutouts",
+                        data=cutouts_payload,
+                        headers=bad_headers,
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(req_unauth)
+                    self.assertEqual(ctx.exception.code, 401)
+                    self.assertIn("Bearer", ctx.exception.headers.get("WWW-Authenticate", ""))
+
+                auth_headers = {
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {test_key}",
+                }
+
+                # POST /v1/cutouts with valid Bearer token
                 req_c = urllib.request.Request(
                     f"http://127.0.0.1:{port}/v1/cutouts",
-                    data=json.dumps({"image_base64": img_b64, "crop_style": "clean_white", "max_lines": 4}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    data=cutouts_payload,
+                    headers=auth_headers,
                     method="POST",
                 )
                 with urllib.request.urlopen(req_c) as r:
@@ -830,7 +904,7 @@ class TestOrliPipelinePackageAndServer(unittest.TestCase):
                 self.assertIn("lines", out_c)
                 self.assertTrue(out_c["has_ink_mask"])
 
-                # POST /v1/align
+                # POST /v1/align with valid Bearer token
                 dummy_target = {
                     "schemaVersion": "sample-page/1.0",
                     "id": "test-page-1",
@@ -849,7 +923,7 @@ class TestOrliPipelinePackageAndServer(unittest.TestCase):
                 req_a = urllib.request.Request(
                     f"http://127.0.0.1:{port}/v1/align",
                     data=json.dumps({"image_base64": img_b64, "target_labels": dummy_target, "max_lines": 4}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers=auth_headers,
                     method="POST",
                 )
                 with urllib.request.urlopen(req_a) as r:
@@ -857,6 +931,26 @@ class TestOrliPipelinePackageAndServer(unittest.TestCase):
                 self.assertEqual(out_a["schemaVersion"], SCHEMA_ALIGNED)
                 self.assertEqual(out_a["sample_id"], "test-page-1")
                 self.assertIn("aligned_lines", out_a)
+
+                # Chunked Transfer-Encoding request body with valid Bearer token
+                import http.client
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+                try:
+                    conn.putrequest("POST", "/v1/cutouts")
+                    conn.putheader("Content-Type", "application/json")
+                    conn.putheader("Authorization", f"Bearer {test_key}")
+                    conn.putheader("Transfer-Encoding", "chunked")
+                    conn.endheaders()
+                    mid = len(cutouts_payload) // 2
+                    for part in (cutouts_payload[:mid], cutouts_payload[mid:]):
+                        conn.send(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+                    conn.send(b"0\r\n\r\n")
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    out_chunked = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(out_chunked["schemaVersion"], SCHEMA_CUTOUTS)
+                finally:
+                    conn.close()
             finally:
                 srv.shutdown()
                 srv.server_close()

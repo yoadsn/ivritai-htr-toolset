@@ -99,32 +99,35 @@ The inference runtime (`orli_ft/pipeline.py`, `orli_ft/model.py`, `orli_ft/seam_
 
 ```bash
 .venv/bin/python -m orli_ft.package \
-  --checkpoint orli_ft/runs/20261214_orli_v2_cutout_mask_mps_1500/checkpoints/best_mask.safetensors \
-  --out dist/orli-v2-cutout \
+  --checkpoint orli_ft/runs/orli-v6-calibrated-1500/checkpoints/best.safetensors \
+  --out dist/orli-v6-cutout \
   --dtype bf16
 ```
 
-### 2. Run the Inference Server (NVIDIA L4 / CUDA or local MPS)
+### 2. Run the Inference Server (NVIDIA L4 / CUDA, Cloud Run L4, or local MPS)
 
 ```bash
 # Directly on an NVIDIA L4 GPU (bf16 Tensor Cores + TF32)
-python -m orli_ft.server \
-  --artifact dist/orli-v2-cutout \
+ORLI_API_KEY="<bearer-key>" ORLI_REQUIRE_AUTH=1 python -m orli_ft.server \
+  --artifact dist/orli-v6-cutout \
   --device cuda --precision bf16 --host 0.0.0.0 --port 8080 --warmup
 
-# Or build & run the generated L4 container
-docker build --platform linux/amd64 -f dist/orli-v2-cutout/Dockerfile.infer -t orli-htr-server:latest .
-docker run --gpus all -p 8080:8080 orli-htr-server:latest
+# Build & run the generated L4 container locally
+docker build --platform linux/amd64 -f dist/orli-v6-cutout/Dockerfile.infer -t orli-htr-server:latest .
+docker run --gpus all -p 8080:8080 -e ORLI_API_KEY="<bearer-key>" -e ORLI_REQUIRE_AUTH=1 orli-htr-server:latest
+
+# Or deploy directly to GCP Cloud Run L4 Service (see orli/gcp-serve/README.md)
+orli/gcp-serve/deploy.sh
 ```
 
 ### 3. CLI & Live Testing in the Viewer
 
 ```bash
 # CLI: Align image + target JSON
-.venv/bin/python -m orli_ft.pipeline align --checkpoint dist/orli-v2-cutout --image page.jpg --target page.json --out aligned.json
+.venv/bin/python -m orli_ft.pipeline align --checkpoint dist/orli-v6-cutout --image page.jpg --target page.json --out aligned.json
 
 # CLI: Unlabeled image -> line cutouts
-.venv/bin/python -m orli_ft.pipeline cutouts --checkpoint dist/orli-v2-cutout --image raw_page.jpg --crop-style clean_white --include-crops --out cutouts.json
+.venv/bin/python -m orli_ft.pipeline cutouts --checkpoint dist/orli-v6-cutout --image raw_page.jpg --crop-style clean_white --include-crops --out cutouts.json
 ```
 
 Open **`http://127.0.0.1:8002/#line-cutouts`** in the viewer to upload/paste any unlabeled image (or test against the 34 in-the-wild & 45 unlabeled donated photos), switch between `Dimmed QC` / `Clean Masked` / `Raw BBox` cutouts, type line-by-line manual transcriptions, and download `line-cutouts/1.0` JSON.

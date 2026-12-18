@@ -10,8 +10,8 @@ Creates a portable artifact directory containing:
 
 Example:
   .venv/bin/python -m orli_ft.package \
-    --checkpoint orli_ft/runs/20261214_orli_v2_cutout_mask_mps_1500/checkpoints/best_mask.safetensors \
-    --out dist/orli-v2-cutout-l4 \
+    --checkpoint orli_ft/runs/orli-v6-calibrated-1500/checkpoints/best.safetensors \
+    --out dist/orli-v6-cutout \
     --dtype bf16
 """
 
@@ -36,26 +36,26 @@ from orli_ft.pipeline import SCHEMA_ALIGNED, SCHEMA_CUTOUTS
 DEFAULT_BEST_CHECKPOINT = (
     Path(__file__).resolve().parent
     / "runs"
-    / "20261214_orli_v2_cutout_mask_mps_1500"
+    / "orli-v6-calibrated-1500"
     / "checkpoints"
-    / "best_mask.safetensors"
+    / "best.safetensors"
 )
 
 REQUIREMENTS_INFER = """# Minimal inference-only dependencies for orli_ft (NVIDIA L4/CUDA, MPS, CPU)
 # Zero Kraken, zero PyTorch Lightning, zero ink_sep dependencies.
 torch>=2.4.0
-timm>=1.0.0
-safetensors>=0.4.5
-numpy>=1.26.0
-scipy>=1.13.0
-pillow>=10.4.0
+timm==1.0.32
+safetensors==0.5.3
+numpy==2.1.3
+scipy==1.14.1
+pillow==11.1.0
 """
 
-DOCKERFILE_INFER = """# Standalone ORLI Align + Line Cutouts inference server for NVIDIA L4 (Ada Lovelace, CUDA 12.x)
+DOCKERFILE_INFER = """# Standalone ORLI v6 Align + Line Cutouts inference server for NVIDIA L4 (Ada Lovelace, CUDA 12.x)
 # Build from the repository root after packaging the artifact:
-#   docker build -f <artifact_dir>/Dockerfile.infer -t orli-htr-server:latest .
-# Run on an NVIDIA L4 GPU:
-#   docker run --gpus all -p 8080:8080 orli-htr-server:latest
+#   docker build --platform linux/amd64 -f <artifact_dir>/Dockerfile.infer -t orli-htr-server:latest .
+# Run on an NVIDIA L4 GPU (or Cloud Run L4 service):
+#   docker run --gpus all -p 8080:8080 -e ORLI_API_KEY=<secret> orli-htr-server:latest
 
 FROM pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
 
@@ -65,17 +65,21 @@ ENV PYTHONDONTWRITEBYTECODE=1 \\
     ORLI_DEVICE=cuda \\
     ORLI_PRECISION=bf16 \\
     ORLI_HOST=0.0.0.0 \\
-    ORLI_PORT=8080
+    PORT=8080 \\
+    ORLI_MAX_BODY_BYTES=33554432
 
 WORKDIR /app
 
-# Install minimal inference dependencies (torch is already preinstalled in the base CUDA image)
+# Install minimal inference dependencies matching the verified L4 CUDA runtime
 RUN pip install --no-cache-dir \\
-    "timm>=1.0.0" \\
-    "safetensors>=0.4.5" \\
-    "numpy>=1.26.0" \\
-    "scipy>=1.13.0" \\
-    "pillow>=10.4.0"
+    numpy==2.1.3 \\
+    scipy==1.14.1 \\
+    pillow==11.1.0 \\
+    timm==1.0.32 \\
+    safetensors==0.5.3
+
+ARG SOURCE_GIT_SHA=unknown
+LABEL org.opencontainers.image.revision="${SOURCE_GIT_SHA}"
 
 # Copy only the standalone inference modules (no training data, no ink_sep, no Kraken)
 COPY orli_ft/__init__.py /app/orli_ft/__init__.py
@@ -148,12 +152,75 @@ def _canonicalize_safetensors_header(path: Path) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _extract_run_provenance(ckpt_path: Path) -> dict[str, Any]:
+    """Collect run provenance & checkpoint-matched metrics from ``status.json`` / ``metrics.jsonl``."""
+    provenance: dict[str, Any] = {"source_checkpoint": str(ckpt_path)}
+    run_dir = ckpt_path.parent.parent if ckpt_path.parent.name == "checkpoints" else ckpt_path.parent
+    status_file = run_dir / "status.json"
+    st: dict[str, Any] = {}
+    if status_file.is_file():
+        try:
+            st = json.loads(status_file.read_text(encoding="utf-8"))
+            provenance["run_name"] = st.get("run_name") or run_dir.name
+        except Exception:
+            st = {}
+
+    metrics_file = run_dir / "metrics.jsonl"
+    val_rows: list[dict[str, Any]] = []
+    if metrics_file.is_file():
+        try:
+            for line in metrics_file.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                if rec.get("type") == "val":
+                    val_rows.append(rec)
+        except Exception:
+            val_rows = []
+
+    matched: dict[str, Any] | None = None
+    name = ckpt_path.name
+    if val_rows:
+        if name == "best.safetensors":
+            matched = max(val_rows, key=lambda r: float((r.get("overall") or {}).get("f1", -1.0)))
+        elif name == "best_mask.safetensors":
+            mask_rows = [r for r in val_rows if isinstance(r.get("ink_mask"), dict)]
+            if mask_rows:
+                matched = max(mask_rows, key=lambda r: float((r.get("ink_mask") or {}).get("mask_iou", -1.0)))
+        elif name == "best_hebrew.safetensors":
+            matched = max(val_rows, key=lambda r: float((r.get("hebrew") or {}).get("f1", -1.0)))
+        elif name == "best_layout.safetensors":
+            matched = max(val_rows, key=lambda r: float((r.get("layout") or {}).get("f1", -1.0)))
+        elif name == "latest.safetensors":
+            matched = val_rows[-1]
+
+    if matched is not None:
+        provenance["checkpoint_step"] = int(matched.get("step", 0))
+        summary_metrics: dict[str, Any] = {}
+        for k in ("overall", "hebrew", "other", "layout", "marginalia", "bleed", "pure_neg"):
+            v = matched.get(k)
+            if isinstance(v, dict):
+                summary_metrics[k] = {
+                    mk: mv
+                    for mk, mv in v.items()
+                    if mk in ("f1", "precision", "recall", "kendall_tau", "eos_rate", "neg_fp_lines", "fp_lines")
+                }
+        if isinstance(matched.get("ink_mask"), dict):
+            summary_metrics["ink_mask"] = dict(matched["ink_mask"])
+        provenance["checkpoint_metrics"] = summary_metrics
+    elif st:
+        provenance["checkpoint_step"] = st.get("best_mask_step") or st.get("best_step") or st.get("step")
+        provenance["checkpoint_metrics"] = st.get("best_mask_metrics") or st.get("best_metrics") or {}
+
+    return provenance
+
+
 def package_artifact(
     checkpoint: str | Path,
     out_dir: str | Path,
     *,
-    artifact_id: str = "orli-hebrew-v2-cutout",
-    version: str = "1.0.0",
+    artifact_id: str = "orli-hebrew-v6-cutout",
+    version: str = "6.0.0",
     dtype: str = "bf16",
     image_size: tuple[int, int] = (1920, 1440),
 ) -> dict[str, Any]:
@@ -196,21 +263,16 @@ def package_artifact(
     cfg_path = out / "config.json"
     cfg_path.write_text(json.dumps(model.config.to_dict(), indent=2), encoding="utf-8")
 
-    # Collect optional provenance from run status/summary if checkpoint came from orli_ft/runs
-    provenance: dict[str, Any] = {"source_checkpoint": str(ckpt_path)}
-    run_dir = ckpt_path.parent.parent if ckpt_path.parent.name == "checkpoints" else ckpt_path.parent
-    status_file = run_dir / "status.json"
-    if status_file.is_file():
-        try:
-            st = json.loads(status_file.read_text(encoding="utf-8"))
-            provenance["run_name"] = st.get("run_name") or run_dir.name
-            provenance["best_step"] = st.get("best_mask_step") or st.get("best_step") or st.get("step")
-            provenance["best_metrics"] = st.get("best_mask_metrics") or st.get("best_metrics") or {}
-        except Exception:
-            pass
+    provenance = _extract_run_provenance(ckpt_path)
 
     total_params = sum(p.numel() for p in model.parameters())
     mask_params = sum(p.numel() for p in model.nn["ink_mask_head"].parameters()) if model.enable_ink_mask else 0
+    stem0 = getattr(model.nn["encoder"], "stem_0", None)
+    rlum_extra_params = (
+        sum(p.numel() for p in stem0.extra_conv.parameters())
+        if (stem0 is not None and hasattr(stem0, "extra_conv"))
+        else 0
+    )
 
     manifest: dict[str, Any] = {
         "artifact_id": artifact_id,
@@ -221,7 +283,10 @@ def package_artifact(
         "weights_size_mb": round(weights_path.stat().st_size / (1024 * 1024), 2),
         "weight_dtype": "bfloat16" if target_dtype == torch.bfloat16 else "float32",
         "enable_ink_mask": bool(model.enable_ink_mask),
+        "encoder_input_mode": str(model.config.encoder_input_mode),
+        "mask_stem_mode": str(model.config.mask_stem_mode),
         "total_params": int(total_params),
+        "rlum_extra_params": int(rlum_extra_params),
         "mask_head_params": int(mask_params),
         "image_size": list(image_size),
         "recommended_runtime": {
@@ -269,9 +334,9 @@ def package_artifact(
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="Package ORLI checkpoint into a portable L4/CUDA inference artifact")
     p.add_argument("--checkpoint", default=str(DEFAULT_BEST_CHECKPOINT), help="Source .safetensors checkpoint")
-    p.add_argument("--out", default="dist/orli-v2-cutout", help="Output artifact directory")
-    p.add_argument("--artifact-id", default="orli-hebrew-v2-cutout")
-    p.add_argument("--version", default="1.0.0")
+    p.add_argument("--out", default="dist/orli-v6-cutout", help="Output artifact directory")
+    p.add_argument("--artifact-id", default="orli-hebrew-v6-cutout")
+    p.add_argument("--version", default="6.0.0")
     p.add_argument("--dtype", default="bf16", choices=["bf16", "fp32"], help="Saved tensor dtype (bf16 halves disk/cold-start size)")
     args = p.parse_args(argv)
 

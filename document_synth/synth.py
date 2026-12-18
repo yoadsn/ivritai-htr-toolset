@@ -5149,10 +5149,21 @@ def _render_scene(
         else:
             bleed_alpha = _draw_asemic_foreground(bleed_rng, H, W, bleed_ys, line_spacing, stroke_px)
         bleed_alpha = np.fliplr(bleed_alpha)
-        sigma_b = float(rng.uniform(1.4, 2.8))
+        crisp_light = (
+            domain_resolved != "pure_negative"
+            and pen_resolved != "faint_pencil"
+            and ink_density >= 0.65
+            and bleed_rng.random() < 0.55
+        )
+        if crisp_light:
+            sigma_b = float(rng.uniform(0.45, 1.05))
+            nonunif_s = float(bleed_rng.uniform(0.0, 0.22))
+        else:
+            sigma_b = float(rng.uniform(1.4, 2.8))
+            nonunif_s = float(bleed_rng.uniform(0.35, 0.68))
         bleed_alpha = gaussian_filter(bleed_alpha, sigma=sigma_b)
-        nonunif_s = float(bleed_rng.uniform(0.35, 0.68))
-        bleed_alpha = bleed_alpha * _make_bleed_nonuniform_field(bleed_rng, H, W, nonunif_s)
+        if nonunif_s > 0.02:
+            bleed_alpha = bleed_alpha * _make_bleed_nonuniform_field(bleed_rng, H, W, nonunif_s)
         b_strength = float(rng.uniform(0.09, 0.18) if bleed_resolved == "light" else rng.uniform(0.18, 0.34))
         if domain_resolved == "pure_negative":
             b_strength = min(b_strength, 0.22)
@@ -5542,7 +5553,7 @@ def _render_heavy_bleed_layer(
         reg_mode = str(
             bleed_rng.choice(
                 ["same_grid_verso", "offset_verso", "next_sheet_unmirrored"],
-                p=[0.60, 0.22, 0.18],
+                p=[0.68, 0.18, 0.14],
             )
         )
     if reg_mode == "same_grid_verso" and line_ys:
@@ -5634,9 +5645,14 @@ def _render_heavy_bleed_layer(
         bleed_alpha = np.maximum(bleed_alpha, np.asarray(u_img, dtype=np.float32) / 255.0)
 
     # Mirror horizontally for verso (reverse side of same sheet); keep unmirrored for next-sheet show-through.
-    # Human-calibrated paper-transmission physics (22-sample blind study):
-    # - Spatial non-uniform soak (r=-0.723) + realistic paper diffusion blur (r=-0.680) + relative
-    #   contrast (r=+0.584) keep even hard bleed-through human-distinguishable from faint foreground ink.
+    # Regime-dependent paper-transmission physics (ORLI v7):
+    # - On dark-ink pages (fg_contrast >= 0.34), real thin-paper spiral-notebook verso bleed is predominantly
+    #   CRISP and UNIFORM (72% crisp_verso: sigma_b 0.35-0.90, nonunif 0.0-0.22, 24-44% of fg_contrast),
+    #   clearly separated by page-relative contrast (2.3-4x fainter) + mirrored script. Remaining 28% keep
+    #   diffused/blotchy soak for thicker papers.
+    # - On pure-negative, faint-pencil (fg_contrast < 0.34), or unmirrored next-sheet pages (no strong dark
+    #   anchor), keep human-calibrated diffused + non-uniform physics so bleed stays distinguishable from faint ink.
+    crisp_verso = False
     if reg_mode != "next_sheet_unmirrored":
         bleed_alpha = np.fliplr(bleed_alpha)
         dx = int(bleed_rng.integers(-12, 13))
@@ -5647,11 +5663,13 @@ def _render_heavy_bleed_layer(
             else:
                 shifted[:, :dx] = bleed_alpha[:, -dx:]
             bleed_alpha = shifted
-        sigma_b = (
-            float(bleed_rng.uniform(1.45, 2.45))
-            if is_pure_negative
-            else float(bleed_rng.uniform(1.15, 2.25))
-        )
+        if is_pure_negative:
+            sigma_b = float(bleed_rng.uniform(1.45, 2.45))
+        elif fg_contrast >= 0.34 and bleed_rng.random() < 0.72:
+            crisp_verso = True
+            sigma_b = float(bleed_rng.uniform(0.35, 0.90))
+        else:
+            sigma_b = float(bleed_rng.uniform(1.15, 2.20))
     else:
         dx = int(bleed_rng.integers(-18, 19))
         dy = int(bleed_rng.integers(-10, 11))
@@ -5666,12 +5684,14 @@ def _render_heavy_bleed_layer(
         sigma_b = float(bleed_rng.uniform(1.75, 2.65))
 
     bleed_alpha = gaussian_filter(bleed_alpha, sigma=sigma_b)
-    nonunif_strength = (
-        float(bleed_rng.uniform(0.55, 0.80))
-        if (is_pure_negative or reg_mode == "next_sheet_unmirrored")
-        else float(bleed_rng.uniform(0.45, 0.78))
-    )
-    bleed_alpha = bleed_alpha * _make_bleed_nonuniform_field(bleed_rng, H, W, nonunif_strength)
+    if crisp_verso:
+        nonunif_strength = float(bleed_rng.uniform(0.0, 0.22))
+    elif is_pure_negative or reg_mode == "next_sheet_unmirrored":
+        nonunif_strength = float(bleed_rng.uniform(0.55, 0.80))
+    else:
+        nonunif_strength = float(bleed_rng.uniform(0.45, 0.78))
+    if nonunif_strength > 0.02:
+        bleed_alpha = bleed_alpha * _make_bleed_nonuniform_field(bleed_rng, H, W, nonunif_strength)
     nz = bleed_alpha[bleed_alpha > 0.06]
     if nz.size < 20:
         return np.zeros((H, W, 3), dtype=np.float32), np.zeros((H, W), dtype=np.float32)
@@ -5686,6 +5706,8 @@ def _render_heavy_bleed_layer(
             ratio = float(bleed_rng.uniform(0.18, 0.36))
         elif fg_contrast < 0.25:
             ratio = float(bleed_rng.uniform(0.18, 0.42))
+        elif crisp_verso:
+            ratio = float(bleed_rng.uniform(0.24, 0.44))
         else:
             # 15% hard-end tail up to 0.56 only when paper diffusion + blotchiness clearly separate it
             if sigma_b >= 1.60 and nonunif_strength >= 0.60 and bleed_rng.random() < 0.15:
