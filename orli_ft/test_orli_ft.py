@@ -167,23 +167,62 @@ class TestOrliSynthBaselines(unittest.TestCase):
         )
         self.assertTrue((page[50:110, 140:180] > 0.95).all())
 
-    def test_seed_91425_continuous_lines_across_center_fold_stay_unsplit(self) -> None:
-        cfg = SynthConfig(
-            seed=91425,
-            size=512,
-            domain="hebrew_hand",
-            composition="two_page_spread",
-            curl="mild",
-            page_3d="off",
-            return_baselines=True,
+    def test_two_page_spread_always_clears_center_gutter_and_preserves_rtl_order(self) -> None:
+        # Both crease-only spreads (seeds 8104 and 91425) must clear a center gutter so lines never
+        # bridge across the spine and RTL reading order always places right-page lines before left-page lines.
+        for seed in (8104, 91425):
+            cfg = SynthConfig(
+                seed=seed,
+                size=512,
+                domain="hebrew_hand",
+                composition="two_page_spread",
+                ruling="ruled",
+                stroke_scale="fine",
+                curl="mild",
+                page_3d="off",
+                return_baselines=True,
+            )
+            res = generate_full_page(cfg)
+            bls = res["baselines_px"]
+            self.assertGreaterEqual(len(bls), 10, f"seed {seed} should have >=10 lines")
+            mid_x = res["raster"].width * 0.5
+            spanning = [bl for bl in bls if bl[0][0] < mid_x - 40 and bl[-1][0] > mid_x + 40]
+            self.assertEqual(len(spanning), 0, f"seed {seed} had spine-crossing lines")
+            sides = [("R" if (sum(p[0] for p in bl) / len(bl)) >= mid_x else "L") for bl in bls]
+            if "R" in sides and "L" in sides:
+                self.assertLess(max(i for i, s in enumerate(sides) if s == "R"), min(i for i, s in enumerate(sides) if s == "L"))
+
+    def test_calibrated_heavy_bleed_relative_contrast_and_nonuniformity(self) -> None:
+        import numpy as np
+        from document_synth.synth import _render_heavy_bleed_layer
+
+        H, W = 384, 512
+        R_base = np.full((H, W, 3), 0.78, dtype=np.float32)
+        line_ys = [40.0 + k * 36.0 for k in range(8)]
+        # Pure-negative heavy bleed stays well below crisp faint foreground contrast
+        rng_neg = np.random.default_rng(7303)
+        abs_neg, dist_neg = _render_heavy_bleed_layer(
+            rng_neg, H, W, line_ys, 36.0, 2.0, "fine", "pure_negative", R_base,
+            fg_contrast=0.55, is_pure_negative=True,
         )
-        res = generate_full_page(cfg)
-        bls = res["baselines_px"]
-        self.assertEqual(len(bls), 21)
-        mid_x = res["raster"].width * 0.5
-        # Every line visibly spans the center fold continuously
-        spanning = [bl for bl in bls if bl[0][0] < mid_x - 40 and bl[-1][0] > mid_x + 40]
-        self.assertEqual(len(spanning), 21)
+        self.assertGreater(float(dist_neg.mean()), 0.01)
+        R_neg = R_base * np.exp(-abs_neg)
+        diff_neg = np.power(R_base, 1.0 / 2.2) - np.power(R_neg, 1.0 / 2.2)
+        c_neg = np.max(diff_neg, axis=-1)[dist_neg > 0.5]
+        self.assertLess(float(np.median(c_neg)), 0.16)
+        # Non-uniform paper soak must create meaningful spatial contrast variance
+        self.assertGreater(float(np.std(c_neg) / max(1e-4, np.mean(c_neg))), 0.15)
+
+        # Faint foreground + heavy bleed scales strictly relative to fg_contrast (no 0.32 floor)
+        rng_faint = np.random.default_rng(7305)
+        abs_f, dist_f = _render_heavy_bleed_layer(
+            rng_faint, H, W, line_ys, 36.0, 2.0, "fine", "hebrew_hand", R_base,
+            fg_contrast=0.18, is_pure_negative=False,
+        )
+        R_f = R_base * np.exp(-abs_f)
+        diff_f = np.power(R_base, 1.0 / 2.2) - np.power(R_f, 1.0 / 2.2)
+        c_f = np.max(diff_f, axis=-1)[dist_f > 0.5]
+        self.assertLess(float(np.median(c_f)), 0.10)
 
     def test_heb_printed_scan_bottom_line_not_fragmented(self) -> None:
         from orli_ft.data import VAL_ORLI_SPECS
@@ -653,6 +692,23 @@ class TestOrliModelAndTrainingStep(unittest.TestCase):
         arr_s = np.asarray(shadowed, dtype=np.float32)
         self.assertLess(float(arr_s.min()), 160.0)
         self.assertGreater(float(arr_s.max()), 180.0)
+
+
+        # 5. Pure-negative (0-line) cls_loss uses the >=16*B normalization floor so BOS->EOS
+        # gradients at batch_size=1 are not amplified ~16-26x relative to multi-line pages.
+        neg_t = encode_baselines_to_targets([])
+        neg_batch = collate_orli_batch([{"image": x[0], **neg_t}])
+        pos_t = encode_baselines_to_targets([[[0.1, 0.1 + 0.04 * i], [0.9, 0.1 + 0.04 * i]] for i in range(15)])
+        pos_batch = collate_orli_batch([{"image": x[0], **pos_t}])
+        with torch.no_grad():
+            out_neg = compute_orli_loss(reloaded, neg_batch, mask_loss_weight=0.0)
+            out_pos = compute_orli_loss(reloaded, pos_batch, mask_loss_weight=0.0)
+        self.assertTrue(torch.isfinite(out_neg["cls_loss"]))
+        # On a 1-target empty page floored to denom=16, cls_loss must be much smaller than an unfloored 1-target CE (~1.0+)
+        self.assertLess(float(out_neg["cls_loss"].item()), 0.25)
+        self.assertEqual(float(out_neg["curve_loss"].item()), 0.0)
+        self.assertEqual(float(out_neg["anchor_loss"].item()), 0.0)
+        self.assertGreater(float(out_pos["curve_loss"].item()), 0.0)
 
 
 class TestOrliPipelinePackageAndServer(unittest.TestCase):

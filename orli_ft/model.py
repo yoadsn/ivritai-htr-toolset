@@ -1296,6 +1296,14 @@ def compute_orli_loss(
     valid_curves_mask = target_curves[..., 0] != -1
     num_token_targets = valid_tokens_mask.sum().clamp_min(1)
     num_curve_targets = valid_curves_mask.sum().clamp_min(1)
+    # With batch_size=1, pure-negative (0-line) pages have num_token_targets=1, which otherwise
+    # amplifies BOS->EOS gradients ~16-26x relative to multi-line pages (which divide BOS->LINE
+    # by N+1). Floor empty-page cls normalization to 16 * B to match multi-page per-token weight.
+    cls_norm_denom = (
+        num_token_targets
+        if valid_curves_mask.any()
+        else num_token_targets.clamp_min(16 * int(tokens.shape[0]))
+    )
 
     target_cls_indices = target_tokens.argmax(dim=-1)
     regressor = model.nn["regressor"]
@@ -1328,7 +1336,7 @@ def compute_orli_loss(
     cls_loss: torch.Tensor | None = None
     for pred_tokens in logits["tokens"]:
         step_cls = _focal_ce_loss_from_indices(
-            pred_tokens[valid_tokens_mask], batch_target_cls, num_cls, num_token_targets
+            pred_tokens[valid_tokens_mask], batch_target_cls, num_cls, cls_norm_denom
         )
         cls_loss = step_cls if cls_loss is None else cls_loss + step_cls
     assert cls_loss is not None
