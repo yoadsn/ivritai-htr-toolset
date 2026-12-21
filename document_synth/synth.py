@@ -136,6 +136,10 @@ PRINTED_LATIN_HEADERS = [
     "Form B-12",
 ]
 
+# 27 Hebrew letters (including all 5 final forms ך ם ן ף ץ) + 10 digits = 37 classes
+SYNTH_CHAR_VOCAB: str = "אבגדהוזחטיךכלםמןנסעףפץצקרשת0123456789"
+_SYNTH_CHAR_TO_ID: dict[str, int] = {c: i for i, c in enumerate(SYNTH_CHAR_VOCAB)}
+
 _BASE_HEBREW_WORDS = [
     "רעיונות", "תחילתה", "של", "ידידות", "מופלאה", "האם", "גברים", "יכולים",
     "להראות", "את", "החולשה", "שלהם", "הרגע", "הזה", "קורה", "ממש", "בפגישה",
@@ -239,8 +243,10 @@ class SynthConfig:
     bg_depth: str = "auto"
     allow_surround: bool = True
     return_baselines: bool = False
+    return_char_map: bool = False
     marginalia: str = "off"
     layout: str = "off"
+    allow_curl_rot90: bool = True
 
     def validate(self) -> "SynthConfig":
         if self.size not in (256, 384, 512):
@@ -259,7 +265,7 @@ class SynthConfig:
             ("page_3d", self.page_3d, PAGE_3D_MODES),
             ("bg_depth", self.bg_depth, BG_DEPTH_MODES),
             ("marginalia", self.marginalia, MARGINALIA_MODES),
-            ("layout", self.layout, ("off", "alternating", "a4", "a5", "note", "list", "prose_list")),
+            ("layout", self.layout, ("off", "alternating", "a4", "a5", "note", "note_list", "list", "prose_list")),
         )
         for name, val, allowed in checks:
             if val not in allowed:
@@ -791,6 +797,7 @@ def _draw_font_foreground(
     short_line_cfg: dict | None = None,
     body_rows: dict | None = None,
     markers: dict | None = None,
+    char_pts_out: list[tuple[float, float, int]] | None = None,
 ) -> tuple[np.ndarray, str, list[tuple[int, int, int, int]]]:
     """Render multi-line text using Hebrew, multi-script, or curated exotic/conlang fonts with natural jitter."""
     ss = 3 if stroke_scale == "micro" else 2
@@ -1220,6 +1227,15 @@ def _draw_font_foreground(
                 by1 = min(H - 1, int((wy + bbox[3]) / ss))
                 if bx1 > bx0 + 2 and by1 > by0 + 2:
                     word_boxes.append((bx0, by0, bx1, by1))
+                    if char_pts_out is not None and w_str:
+                        n_ch = len(w_str)
+                        w_span = max(1.0, float(bx1 - bx0))
+                        cy_w = 0.5 * float(by0 + by1)
+                        for ci, ch in enumerate(w_str):
+                            cid = _SYNTH_CHAR_TO_ID.get(ch)
+                            if cid is not None:
+                                cx_c = float(bx0) + ((ci + 0.5) / float(n_ch)) * w_span
+                                char_pts_out.append((cx_c, cy_w, cid))
                 if (baselines_out is not None or marker) and bw > 2:
                     wx0 = float(cursor_x) / ss
                     wx1 = float(cursor_x + bw) / ss
@@ -1290,6 +1306,16 @@ def _draw_font_foreground(
             x = round(marker_edge * ss) - (width if rtl else 0)
             y = round((ref_y - line_spacing * 0.25) * ss - height / 2)
             canvas.paste(255, (x, y), patch)
+            if char_pts_out is not None and marker:
+                mx0 = float(x) / float(ss)
+                my0 = float(y) / float(ss)
+                mw = max(1.0, float(width) / float(ss))
+                mh = max(1.0, float(height) / float(ss))
+                m_vis = marker[::-1] if rtl else marker
+                for ci, ch in enumerate(m_vis):
+                    cid = _SYNTH_CHAR_TO_ID.get(ch)
+                    if cid is not None:
+                        char_pts_out.append((mx0 + ((ci + 0.5) / max(1, len(m_vis))) * mw, my0 + 0.5 * mh, cid))
             line_word_anchors.insert(len(line_word_anchors) if rtl else 0, (marker_edge, ref_y))
 
         if baselines_out is not None and len(line_word_anchors) >= 2:
@@ -1319,6 +1345,17 @@ def _draw_font_foreground(
                     xo = pts[:, 0] - ddx
                     yo = pts[:, 1] - ddy
                 entry["pts"] = np.stack([xo, yo], axis=-1).astype(np.float32)
+        if char_pts_out is not None and char_pts_out:
+            c_arr = np.asarray([(p[0], p[1]) for p in char_pts_out], dtype=np.float32)
+            xo = c_arr[:, 0].copy()
+            yo = c_arr[:, 1].copy()
+            for _ in range(3):
+                ddx = map_coordinates(dx, [np.clip(yo, 0, H - 1), np.clip(xo, 0, W - 1)], order=1, mode="nearest")
+                ddy = map_coordinates(dy, [np.clip(yo, 0, H - 1), np.clip(xo, 0, W - 1)], order=1, mode="nearest")
+                xo = c_arr[:, 0] - ddx
+                yo = c_arr[:, 1] - ddy
+            for idx_c in range(len(char_pts_out)):
+                char_pts_out[idx_c] = (float(xo[idx_c]), float(yo[idx_c]), char_pts_out[idx_c][2])
 
     if baselines_out is not None:
         baselines_out.extend(raw_font_lines)
@@ -3826,6 +3863,54 @@ def _map_baselines_through_2d_warp(
     return out
 
 
+def _map_points_through_2d_warp(
+    pts_xy: np.ndarray,
+    H: int,
+    W: int,
+    warp_params: dict | None,
+) -> np.ndarray:
+    """Map arbitrary 2D point array (N, 2) through exact 2D curl/perspective warp without resampling."""
+    pts = np.asarray(pts_xy, dtype=np.float32).reshape(-1, 2)
+    if not warp_params or pts.shape[0] == 0:
+        return pts
+    deg = float(warp_params["deg"])
+    curl_amp = float(warp_params["curl_amp"])
+    persp_x = float(warp_params["persp_x"])
+    persp_y = float(warp_params["persp_y"])
+    gutter_side = float(warp_params["gutter_side"])
+    curl_sign = float(warp_params["curl_sign"])
+
+    cy, cx = H * 0.5, W * 0.5
+    rad = math.radians(deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+    sx_t = pts[:, 0]
+    sy_t = pts[:, 1]
+    dx0 = sx_t - cx
+    dy0 = sy_t - cy
+    xo = cx + dx0 * ca + dy0 * sa
+    yo = cy - dx0 * sa + dy0 * ca
+    eps = 0.5
+    for _ in range(6):
+        fx, fy = _eval_2d_warp_inverse(xo, yo, H, W, deg, curl_amp, persp_x, persp_y, gutter_side, curl_sign)
+        rx = fx - sx_t
+        ry = fy - sy_t
+        if float(np.max(np.abs(rx)) + np.max(np.abs(ry))) < 1e-3:
+            break
+        fx_dx, fy_dx = _eval_2d_warp_inverse(xo + eps, yo, H, W, deg, curl_amp, persp_x, persp_y, gutter_side, curl_sign)
+        fx_dy, fy_dy = _eval_2d_warp_inverse(xo, yo + eps, H, W, deg, curl_amp, persp_x, persp_y, gutter_side, curl_sign)
+        j00 = (fx_dx - fx) / eps
+        j10 = (fy_dx - fy) / eps
+        j01 = (fx_dy - fx) / eps
+        j11 = (fy_dy - fy) / eps
+        det = j00 * j11 - j01 * j10
+        safe_det = np.where(np.abs(det) < 1e-6, 1.0, det)
+        step_x = (j11 * rx - j01 * ry) / safe_det
+        step_y = (-j10 * rx + j00 * ry) / safe_det
+        xo = xo - np.clip(step_x, -40.0, 40.0)
+        yo = yo - np.clip(step_y, -40.0, 40.0)
+    return np.stack([xo, yo], axis=-1).astype(np.float32)
+
+
 def _clip_and_split_baselines_flat(
     baselines: list[dict],
     region_keep_mask: np.ndarray | None,
@@ -4141,6 +4226,7 @@ def _warp_curl_and_perspective(
     curl_mode: str,
     page_mask: np.ndarray | None = None,
     return_warp_params: bool = False,
+    allow_rot90: bool = True,
 ) -> tuple:
     """Apply identical 3D cylindrical gutter curl + rotation + tilt to image and targets."""
     H, W = alpha_ink.shape
@@ -4162,7 +4248,7 @@ def _warp_curl_and_perspective(
         persp_x = float(rng.uniform(-0.04, 0.04))
         persp_y = float(rng.uniform(-0.04, 0.04))
     else:  # strong
-        if rng.random() < 0.14:
+        if allow_rot90 and rng.random() < 0.14:
             deg = float(rng.choice([-90.0, 90.0])) + float(rng.uniform(-8.0, 8.0))
         else:
             deg = float(rng.uniform(-20.0, 20.0))
@@ -4914,6 +5000,7 @@ def _render_scene(
     # 1. Foreground clean handwritten ink alpha (+ optional secondary color diagram/annotation ink)
     word_boxes: list[tuple[int, int, int, int]] = []
     raw_baselines: list[dict] | None = [] if cfg.return_baselines else None
+    raw_char_pts: list[tuple[float, float, int]] | None = [] if cfg.return_char_map else None
     source_desc = domain_resolved
     alpha_ink2 = np.zeros((H, W), dtype=np.float32)
     if domain_resolved == "pure_negative":
@@ -4960,7 +5047,7 @@ def _render_scene(
         if cfg.layout != "off" and region_keep_mask is not None:
             cols = np.flatnonzero(region_keep_mask.any(axis=0))
             x0, span = int(cols[0]), int(cols[-1] - cols[0])
-            if cfg.layout in ("list", "prose_list"):
+            if cfg.layout in ("list", "prose_list", "note_list"):
                 rows, markers = plan_list(rng, cfg.layout, len(active_line_ys))
             else:
                 rows = plan_rows(rng, cfg.layout, len(active_line_ys))
@@ -4985,6 +5072,7 @@ def _render_scene(
             short_line_cfg=short_line_cfg,
             body_rows=body_rows,
             markers=markers,
+            char_pts_out=raw_char_pts,
         )
 
     if region_keep_mask is not None and domain_resolved != "pure_negative":
@@ -5291,6 +5379,7 @@ def _render_scene(
     sl_x = slice(pad, pad + vis_w)
     p3d_meta: dict[str, object] | None = None
     warped_baselines: list[dict] = []
+    warped_char_pts: list[tuple[float, float, int]] = []
     if use_page_3d:
         flat_baselines: list[dict] = []
         if cfg.return_baselines and raw_baselines:
@@ -5323,6 +5412,25 @@ def _render_scene(
                 b_crop["pts"] = b["pts"] - np.array([float(pad), float(pad)], dtype=np.float32)
                 p3d_polys.append(b_crop)
 
+        p3d_char_in: np.ndarray | None = None
+        p3d_char_ids: list[int] = []
+        if cfg.return_char_map and raw_char_pts:
+            # Keep only characters whose pre-3D ink is actually present inside the visible page crop
+            a_crop_pre = alpha_ink[sl_y, sl_x]
+            pts_tmp = []
+            for cx_p, cy_p, cid in raw_char_pts:
+                lx = cx_p - float(pad)
+                ly = cy_p - float(pad)
+                ix, iy = int(round(lx)), int(round(ly))
+                if 0 <= ix < vis_w and 0 <= iy < vis_h:
+                    r_chk = 5
+                    patch_a = a_crop_pre[max(0, iy - r_chk) : min(vis_h, iy + r_chk + 1), max(0, ix - r_chk) : min(vis_w, ix + r_chk + 1)]
+                    if patch_a.size > 0 and float(patch_a.max()) > 0.15:
+                        pts_tmp.append((lx, ly))
+                        p3d_char_ids.append(cid)
+            if pts_tmp:
+                p3d_char_in = np.asarray(pts_tmp, dtype=np.float32)
+
         p3d = render_page_3d(
             rng=rng,
             R_page=R_page[sl_y, sl_x],
@@ -5336,6 +5444,7 @@ def _render_scene(
             bg_depth=cfg.bg_depth,
             framing=framing,
             polylines_px=p3d_polys,
+            char_pts_px=p3d_char_in,
         )
         R_crop = p3d["R_lin"]
         alpha_gt = p3d["alpha_gt"]
@@ -5345,6 +5454,13 @@ def _render_scene(
         p3d_meta = p3d["meta"]
         if cfg.return_baselines:
             warped_baselines = p3d.get("polylines_px", [])
+        if cfg.return_char_map and p3d_char_in is not None:
+            proj_c = p3d.get("char_pts_px")
+            vis_c = p3d.get("char_pts_vis")
+            if proj_c is not None and vis_c is not None:
+                for idx_c in range(len(p3d_char_ids)):
+                    if bool(vis_c[idx_c]):
+                        warped_char_pts.append((float(proj_c[idx_c, 0]), float(proj_c[idx_c, 1]), p3d_char_ids[idx_c]))
 
         if clutter_resolved in ("finger_shadow", "all_clutter"):
             R_crop, alpha_gt, distractor_gt, fmask = _apply_finger_occluder(
@@ -5394,7 +5510,8 @@ def _render_scene(
             page_mask_full = page_mask_full * (1.0 - cmask)
 
         # 10. Shared 3D cylindrical curl + tilt warp, then center-crop to vis_h x vis_w
-        if cfg.return_baselines:
+        need_wparams = bool(cfg.return_baselines or cfg.return_char_map)
+        if need_wparams:
             flat_baselines = (
                 _clip_and_split_baselines_flat(
                     raw_baselines,
@@ -5407,20 +5524,51 @@ def _render_scene(
                     alpha_ink_raw=alpha_ink_pre_occl,
                     page_mask_full=page_mask_full,
                 )
-                if raw_baselines
+                if (cfg.return_baselines and raw_baselines)
                 else []
             )
             R_warped, alpha_warped, dist_warped, gutter_shade, pmask_warped, wparams = _warp_curl_and_perspective(
-                rng, R_page, alpha_ink, distractor, curl_resolved, page_mask=page_mask_full, return_warp_params=True
+                rng,
+                R_page,
+                alpha_ink,
+                distractor,
+                curl_resolved,
+                page_mask=page_mask_full,
+                return_warp_params=True,
+                allow_rot90=cfg.allow_curl_rot90,
             )
-            mapped = _map_baselines_through_2d_warp(flat_baselines, H, W, wparams)
-            for b in mapped:
-                b_crop = dict(b)
-                b_crop["pts"] = b["pts"] - np.array([float(pad), float(pad)], dtype=np.float32)
-                warped_baselines.append(b_crop)
+            if cfg.return_baselines:
+                mapped = _map_baselines_through_2d_warp(flat_baselines, H, W, wparams)
+                for b in mapped:
+                    b_crop = dict(b)
+                    b_crop["pts"] = b["pts"] - np.array([float(pad), float(pad)], dtype=np.float32)
+                    warped_baselines.append(b_crop)
+            if cfg.return_char_map and raw_char_pts:
+                pts_keep = []
+                ids_keep = []
+                for cx_p, cy_p, cid in raw_char_pts:
+                    ix, iy = int(round(cx_p)), int(round(cy_p))
+                    if 0 <= ix < W and 0 <= iy < H:
+                        r_chk = 5
+                        pa = alpha_ink[max(0, iy - r_chk) : min(H, iy + r_chk + 1), max(0, ix - r_chk) : min(W, ix + r_chk + 1)]
+                        if pa.size > 0 and float(pa.max()) > 0.15:
+                            pts_keep.append((cx_p, cy_p))
+                            ids_keep.append(cid)
+                if pts_keep:
+                    mapped_c = _map_points_through_2d_warp(np.asarray(pts_keep, dtype=np.float32), H, W, wparams)
+                    for idx_c in range(len(ids_keep)):
+                        warped_char_pts.append(
+                            (float(mapped_c[idx_c, 0]) - float(pad), float(mapped_c[idx_c, 1]) - float(pad), ids_keep[idx_c])
+                        )
         else:
             R_warped, alpha_warped, dist_warped, gutter_shade, pmask_warped = _warp_curl_and_perspective(
-                rng, R_page, alpha_ink, distractor, curl_resolved, page_mask=page_mask_full
+                rng,
+                R_page,
+                alpha_ink,
+                distractor,
+                curl_resolved,
+                page_mask=page_mask_full,
+                allow_rot90=cfg.allow_curl_rot90,
             )
         R_crop = R_warped[sl_y, sl_x]
         alpha_gt = np.clip(alpha_warped[sl_y, sl_x], 0.0, 1.0).astype(np.float32)
@@ -5460,7 +5608,7 @@ def _render_scene(
         "resolved": {
             "composition": composition_resolved,
             "fill_mode": fill_mode,
-            "list_markers": list(markers.values()) if cfg.layout in ("list", "prose_list") and fill_mode == cfg.layout else [],
+            "list_markers": list(markers.values()) if cfg.layout in ("list", "prose_list", "note_list") and fill_mode == cfg.layout else [],
             "page_size": f"{vis_w}x{vis_h}",
             "domain": domain_resolved,
             "source": source_desc,
@@ -5483,6 +5631,19 @@ def _render_scene(
             "distractor_coverage_pct": round(dist_ratio * 100.0, 2),
         },
     }
+    if cfg.return_char_map:
+        G_ch = 64
+        cmap = np.zeros((len(SYNTH_CHAR_VOCAB), G_ch, G_ch), dtype=np.uint8)
+        for wx, wy, cid in warped_char_pts:
+            ix, iy = int(round(wx)), int(round(wy))
+            if 0 <= ix < vis_w and 0 <= iy < vis_h:
+                r_chk = 5
+                pa = alpha_gt[max(0, iy - r_chk) : min(vis_h, iy + r_chk + 1), max(0, ix - r_chk) : min(vis_w, ix + r_chk + 1)]
+                if pa.size > 0 and float(pa.max()) > 0.12:
+                    gx = min(G_ch - 1, max(0, int((wx / float(max(vis_w, 1))) * G_ch)))
+                    gy = min(G_ch - 1, max(0, int((wy / float(max(vis_h, 1))) * G_ch)))
+                    cmap[cid, gy, gx] = 1
+        result["char_map_gt"] = cmap
     if cfg.return_baselines:
         is_rtl = any(bool(b.get("rtl", False)) for b in warped_baselines)
         b_px, b_norm = _finalize_baselines(

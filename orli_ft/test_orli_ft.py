@@ -955,6 +955,181 @@ class TestOrliPipelinePackageAndServer(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_orient_heb_pre_stage_bundling_and_output_contract(self):
+        import base64
+        import io
+        import json
+        import tempfile
+        import threading
+        import urllib.error
+        import urllib.request
+        import numpy as np
+        from PIL import Image
+
+        from orient_heb.model import OrientHebConfig, OrientHebModel, apply_cw_rotation_pil
+        from orli_ft.model import OrliConfig, OrliModel
+        from orli_ft.package import package_artifact
+        from orli_ft.pipeline import (
+            OrliPipeline,
+            SCHEMA_ALIGNED,
+            SCHEMA_CUTOUTS,
+            apply_rotation,
+            ccw_to_cw,
+            cw_to_ccw,
+        )
+        from orli_ft.server import create_server
+
+        # 1. Exact pixel-for-pixel parity between CW rotation and pipeline PIL CCW rotation
+        im_asym = Image.new("RGB", (120, 80), (240, 240, 240))
+        arr = np.array(im_asym)
+        arr[0:20, 0:40] = [255, 0, 0]    # top-left red marker
+        arr[60:80, 90:120] = [0, 0, 255]  # bottom-right blue marker
+        im_asym = Image.fromarray(arr, mode="RGB")
+        for cw in (0, 90, 180, 270):
+            ccw = cw_to_ccw(cw)
+            self.assertEqual(ccw_to_cw(ccw), cw)
+            im_cw = apply_cw_rotation_pil(im_asym, cw)
+            im_ccw = apply_rotation(im_asym, ccw)
+            self.assertEqual(im_cw.size, im_ccw.size)
+            self.assertTrue(np.array_equal(np.asarray(im_cw), np.asarray(im_ccw)))
+
+        # 2. Bundle pico ORLI + lightweight v4 OrientHebModel into one artifact and verify auto-discovery + server outputs
+        orli_cfg = OrliConfig(
+            model_variant="pico",
+            image_size=(320, 256),
+            max_predicted_lines=8,
+            enable_ink_mask=True,
+            encoder_input_mode="rlum9ch",
+            mask_stem_mode="rlum_ms",
+        )
+        orli_m = OrliModel(orli_cfg, pretrained_backbone=False)
+        orient_cfg = OrientHebConfig(
+            glance_size=256,
+            crop_size=96,
+            backbone_name="convnextv2_atto",
+            detail_backbone_name="convnextv2_atto",
+            detail_only_orient=True,
+            multiscale_crops=True,
+            use_detail_s3=True,
+            use_char_aux=True,
+            scale_group_dropout=True,
+        )
+        orient_m = OrientHebModel(orient_cfg, pretrained_backbone=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            raw_orli = orli_m.save_pretrained(Path(tmp) / "raw_orli", filename="best.safetensors")
+            raw_orient = orient_m.save_pretrained(Path(tmp) / "raw_orient")
+            art_dir = Path(tmp) / "artifact"
+            manifest = package_artifact(
+                raw_orli,
+                art_dir,
+                dtype="bf16",
+                image_size=(320, 256),
+                orient_checkpoint=raw_orient,
+                orient_artifact_id="orient-heb-test-v4",
+                orient_tta_mode="off",
+            )
+            self.assertIn("orient_heb", manifest)
+            self.assertEqual(manifest["orient_heb"]["artifact_id"], "orient-heb-test-v4")
+            self.assertTrue((art_dir / "orient_heb" / "model.safetensors").is_file())
+            self.assertTrue((art_dir / "orient_heb" / "config.json").is_file())
+
+            # Auto-discovers bundled orient_heb/ without needing orient_checkpoint arg
+            pipe = OrliPipeline(art_dir, device="cpu", precision="fp32", image_size=(320, 256), max_lines=4)
+            self.assertTrue(pipe.has_orient_heb)
+            self.assertEqual(pipe.orient_model_id, "orient-heb-test-v4")
+            self.assertEqual(pipe.orient_tta_mode, "off")
+            self.assertGreaterEqual(pipe.warmup(), 0.0)
+
+            srv = create_server(pipe, host="127.0.0.1", port=0)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health") as r:
+                    health = json.loads(r.read())
+                self.assertTrue(health["has_orient_heb"])
+                self.assertEqual(health["orient_model_id"], "orient-heb-test-v4")
+
+                im_rect = Image.new("RGB", (300, 200), (245, 245, 240))
+                buf = io.BytesIO()
+                im_rect.save(buf, format="JPEG", quality=85)
+                img_b64 = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+                # Auto-orient cutouts
+                req_c = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/cutouts",
+                    data=json.dumps({"image_base64": img_b64, "max_lines": 4}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_c) as r:
+                    out_c = json.loads(r.read())
+                self.assertEqual(out_c["schemaVersion"], SCHEMA_CUTOUTS)
+                self.assertIn("rot_cw_deg", out_c)
+                self.assertIn("orientation", out_c)
+                om = out_c["orientation"]
+                self.assertEqual(om["source"], "orient_heb")
+                self.assertEqual(om["rot_cw_deg"], out_c["rot_cw_deg"])
+                self.assertEqual(om["rot_ccw_deg"], out_c["rot_deg"])
+                self.assertEqual(om["rot_ccw_deg"], cw_to_ccw(om["rot_cw_deg"]))
+                self.assertTrue(om["applied_to_output_coords"])
+                self.assertEqual(om["input_size"], [300, 200])
+                self.assertEqual(om["output_size"], out_c["image_size"])
+                # Consumer rotating input clockwise by rot_cw_deg must match image_size!
+                rot_consumer = apply_cw_rotation_pil(im_rect, out_c["rot_cw_deg"])
+                self.assertEqual(list(rot_consumer.size), out_c["image_size"])
+                self.assertIsNotNone(out_c["timing_ms"]["orient"])
+
+                # Manual rot_cw_deg=90 override in /v1/align (300x200 rotated 90° CW -> 200x300, PIL CCW = 270)
+                dummy_target = {
+                    "schemaVersion": "sample-page/1.0",
+                    "id": "orient-test-page",
+                    "page": {"type": "note", "widthMm": 148, "heightMm": 210},
+                    "render": {"fontMm": 7.0, "lineStepMm": 10.0},
+                    "regions": [
+                        {
+                            "id": "r1",
+                            "order": 0,
+                            "lines": [{"id": "l1", "order": 0, "text": "שלום", "baseline": [[10, 20], [90, 20]]}],
+                        }
+                    ],
+                }
+                req_a = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/align",
+                    data=json.dumps({
+                        "image_base64": img_b64,
+                        "target_labels": dummy_target,
+                        "rot_cw_deg": 90,
+                        "max_lines": 4,
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_a) as r:
+                    out_a = json.loads(r.read())
+                self.assertEqual(out_a["schemaVersion"], SCHEMA_ALIGNED)
+                self.assertEqual(out_a["rot_cw_deg"], 90)
+                self.assertEqual(out_a["rot_deg"], 270)
+                self.assertEqual(out_a["image_size"], [200, 300])
+                self.assertEqual(out_a["orientation"]["source"], "manual")
+                self.assertEqual(out_a["orientation"]["rot_cw_deg"], 90)
+                self.assertEqual(out_a["orientation"]["rot_ccw_deg"], 270)
+
+                # Conflicting rot_deg + rot_cw_deg must return HTTP 400
+                req_bad = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/cutouts",
+                    data=json.dumps({"image_base64": img_b64, "rot_deg": 90, "rot_cw_deg": 90}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_bad)
+                self.assertEqual(ctx.exception.code, 400)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

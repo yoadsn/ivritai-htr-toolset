@@ -61,5 +61,8 @@ archive/orli-comparison/outputs/
 orli_ft/runs/
 orli_ft/feedback/
 orli_ft/donated_cache/
+orient_heb/runs/
+# Local annotations referencing donated contributor uploads
+orient_heb/donated_orientations_*.json
 *.safetensors
 archive/orli-comparison/.venv/

@@ -71,6 +71,7 @@ SAMPLES_DIR = FEEDBACK_DIR / "samples"
 FEEDBACK_JSONL = FEEDBACK_DIR / "feedback.jsonl"
 RUNS_DIR = HERE / "runs"
 ORLI_RUNS_DIR = HERE.parent / "orli_ft" / "runs"
+ORIENT_RUNS_DIR = HERE.parent / "orient_heb" / "runs"
 ORLI_FEEDBACK_DIR = HERE.parent / "orli_ft" / "feedback"
 ORLI_FEEDBACK_SAMPLES_DIR = ORLI_FEEDBACK_DIR / "samples"
 ORLI_FEEDBACK_JSONL = ORLI_FEEDBACK_DIR / "feedback.jsonl"
@@ -1200,8 +1201,331 @@ def describe_orli_architecture(input_h: int = 1920, input_w: int = 1440) -> dict
     }
 
 
+def describe_orient_heb_architecture(input_h: int = 768, input_w: int = 768) -> dict:
+    """Return an interactive graph spec for Orient Heb (proposed Option B dual-stream orientation model).
+
+    Pre-ORLI 4-way Hebrew page orientation classifier ({0°, 90°, 180°, 270°}) combining:
+      - Stream 1 (Glance): Square letterboxed 9-ch R_lum ConvNeXtV2-Atto + aux α_ink FPN +
+        directional margin projections + ink-bbox-relative CoordConv 8×8 RoI grid.
+      - Stream 2 (Detail): Ink-guided K=10 native-resolution crops (6 interior + 4 block edges) ->
+        shared ConvNeXtV2-Atto script CNN + gated Attention MIL pooling (+ optional 4-way TTA).
+      - Fusion: Modality-dropout dual-stream MLP -> calibrated 4-way orientation + rotate once before ORLI.
+    """
+    side = max(384, min(1024, (int(max(input_h, input_w)) // 32) * 32))
+    h, w = side, side
+    h4, w4 = h // 4, w // 4
+    h8, w8 = h // 8, w // 8
+    h16, w16 = h // 16, w // 16
+    h32, w32 = h // 32, w // 32
+
+    # Exact parameter counts for implemented OrientHebModel (ConvNeXtV2-Atto dual-stream, ~8.18M params)
+    glance_enc_params = 3_390_640   # ConvNeXtV2-Atto (9-ch gated non-zero R_lum stem + 4 stages: 40/80/160/320)
+    alpha_fpn_params = 110_817      # Lightweight 3-level FPN (1/16, 1/8, 1/4) -> 1-ch aux α_ink mask
+    margin_proj_params = 96_896     # Noise-robust 5th/95th quantile 1D row/col ConvNet -> [B, 128]
+    roi_grid_params = 492_416       # Ink-bbox CoordConv + 8×8 RoI-Align spatial grid encoder -> [B, 256]
+    detail_cnn_params = 3_413_200   # Shared ConvNeXtV2-Atto (4-ch gated [ΔI_RGB, α_ink] + 2×2 quad proj) on K=12 crops
+    mil_pool_params = 328_833       # Gated Attention MIL aggregator (640 -> 256)
+    fusion_params = 346_496         # LayerNorm + modality-dropout gated fusion MLP (640 -> 384 -> 256)
+    head_params = 3_596             # Fused 4-way head + Glance/Detail aux 4-way heads
+    try:
+        from orient_heb.model import OrientHebModel as _OrientHebModel
+
+        _oh = _OrientHebModel(pretrained_backbone=False)
+        glance_enc_params = sum(p.numel() for p in _oh.glance_enc.parameters())
+        alpha_fpn_params = sum(p.numel() for p in _oh.alpha_head.parameters())
+        margin_proj_params = sum(p.numel() for p in _oh.margin_enc.parameters())
+        roi_grid_params = sum(p.numel() for p in _oh.roi_grid.parameters())
+        detail_cnn_params = sum(p.numel() for p in _oh.detail_enc.parameters()) + sum(
+            p.numel() for p in _oh.detail_quad_proj.parameters()
+        )
+        mil_pool_params = sum(p.numel() for p in _oh.detail_mil.parameters())
+        fusion_params = sum(p.numel() for p in _oh.fusion.parameters())
+        head_params = (
+            sum(p.numel() for p in _oh.head.parameters())
+            + sum(p.numel() for p in _oh.glance_head.parameters())
+            + sum(p.numel() for p in _oh.detail_head.parameters())
+        )
+    except Exception:
+        pass
+
+    total_params = (
+        glance_enc_params
+        + alpha_fpn_params
+        + margin_proj_params
+        + roi_grid_params
+        + detail_cnn_params
+        + mil_pool_params
+        + fusion_params
+        + head_params
+    )
+
+    def pct(n: int) -> float:
+        return round(100.0 * n / total_params, 2)
+
+    nodes = [
+        {
+            "id": "oh_input",
+            "name": "Raw Photo Input & Square Letterbox",
+            "short": "Native RGB + Sq Letterbox",
+            "kind": "Input",
+            "stage": "input",
+            "scale": "1/1",
+            "in_shape": "[B, 3, H_orig, W_orig]",
+            "out_shape": f"Sq [B, 3, {h}, {w}] + Native",
+            "params": 0,
+            "role": "Feeds an aspect-preserving square letterbox into Stream 1 (Glance) while keeping the full native-resolution photo untouched for Stream 2 (Detail crops).",
+            "ops": [
+                f"Aspect-preserving resize so max(H_orig, W_orig) = {side}, centered on neutral paper-gray square canvas ({h}×{w})",
+                "Keep native full-res RGB buffer in memory for high-res Hebrew glyph/punctuation sampling",
+                "Zero aspect-ratio squashing: a 90° photo rotation produces an exact 90° pixel-grid rotation",
+            ],
+            "why": "Square letterboxing mathematically kills the aspect-ratio shortcut (W > H no longer leaks 90°/270°), handles both portrait sheets and landscape two-page spreads symmetrically, and prevents 1.78× glyph distortion.",
+        },
+        {
+            "id": "oh_rlum_prep",
+            "name": "Isotropic 9-ch R_lum + ΔI Preprocessor",
+            "short": "9-ch R_lum + ΔI Prep",
+            "kind": "Preprocessor",
+            "stage": "prep",
+            "scale": "1/1",
+            "in_shape": f"[B, 3, {h}, {w}]",
+            "out_shape": f"[B, 9, {h}, {w}]",
+            "params": 0,
+            "role": "Computes the exact same shadow-flattening Beer-Lambert ΔI and wide luminance-reflectance R_lum channels as ORLI, using strictly isotropic Gaussian blurs.",
+            "ops": [
+                "ch 0..2: ImageNet-normalized RGB",
+                "ch 3..5: Local stroke contrast ΔI = log(G(RGB)+1e-3) − log(RGB+1e-3) (isotropic)",
+                "ch 6..8: Broad shadow-flattening reflectance R_lum = ((RGB / (G_wide(L)+0.04)) − 1) / 0.25",
+            ],
+            "why": "100% rotation-invariant (isotropic kernels) while neutralizing heavy desk shadows, folded page gradients, and uneven phone flash before the Glance encoder ever sees a pixel.",
+        },
+        {
+            "id": "oh_glance_enc",
+            "name": "Glance Backbone · ConvNeXtV2-Atto (4-Rot Native)",
+            "short": "Glance ConvNeXtV2-Atto",
+            "kind": "Encoder",
+            "stage": "enc",
+            "scale": "1/4 → 1/32",
+            "in_shape": f"[B, 9, {h}, {w}]",
+            "out_shape": f"S1[{h4}×{w4}]..S4[{h32}×{w32}]",
+            "params": glance_enc_params,
+            "role": "Fast ~10 ms whole-page backbone trained uniformly on all 4 rotations {0°, 90°, 180°, 270°} to separate foreground writing from distractors and encode page layout.",
+            "ops": [
+                "9-ch GatedExtraChannelStem: pretrained RGB + small non-zero init (0.05·σ) & learnable gate (0.25) on ΔI/R_lum (2.5× LR, 0 WD)",
+                f"4 ConvNeXtV2-Atto stages: 40 ch (1/4={h4}×{w4}), 80 ch (1/8={h8}×{w8}), 160 ch (1/16={h16}×{w16}), 320 ch (1/32={h32}×{w32})",
+                "Trained equally across {0°, 90°, 180°, 270°} with zero upright bias and zero coupling to ORLI checkpoints",
+            ],
+            "why": "Small non-zero gated init guarantees immediate gradient flow into ΔI/R_lum channels without destabilizing pretrained RGB, while decoupling Orient Heb from ORLI v6/v7b/v8 weights.",
+        },
+        {
+            "id": "oh_alpha_head",
+            "name": "Crisp 1/2-Res α_ink Head (FPN + MicroEdgeHalfStem)",
+            "short": "Crisp 1/2-Res α_ink Head",
+            "kind": "Decoder",
+            "stage": "dec",
+            "scale": "1/2",
+            "in_shape": f"RGB(1/2) + S1(1/4) + S2(1/8) + S3(1/16)",
+            "out_shape": f"α_ink [B, 1, {h // 2}, {w // 2}]",
+            "params": alpha_fpn_params,
+            "role": "Predicts a razor-sharp 1/2-res 4-rotation-valid foreground α_ink map using InkSep/ORLI's stride-2 micro-edge stem to preserve thin 1–2 px strokes & faint pencil while suppressing ruling, bleed, and desks.",
+            "ops": [
+                f"MicroEdgeHalfStem: 7-ch [RGB, ΔI_micro(σ=3), hp_lum] stride-2 -> 32 ch at {h // 2}×{w // 2}",
+                f"Top-down FPN (S3/S2/S1 -> 64 ch) upsampled to 1/2 res + concat MicroEdgeHalfStem -> 1-ch sigmoid",
+                "InkSep/ORLI crisp mask loss: binary-floor fg-weighted BCE + Charbonnier L1 + pure-neg-safe Dice + 3×3 binary-halo distractor + 1% OHEM",
+            ],
+            "why": "ConvNeXt's stride-4 stem blurs 1–2 px thin strokes; fusing a stride-2 micro-edge stem + 3×3 binary-halo distractor loss preserves crisp thin Hebrew nib edges across all 4 rotations.",
+        },
+        {
+            "id": "oh_margin_proj",
+            "name": "Noise-Robust Quantile Margin & Axis Projections (Stream 1)",
+            "short": "1D Quantile Margins",
+            "kind": "Attention Gate",
+            "stage": "glance",
+            "scale": "1/2 → 1D",
+            "in_shape": f"Cleaned α_ink [B, 1, {h // 2}, {w // 2}]",
+            "out_shape": "Margin Vec [B, 128]",
+            "params": margin_proj_params,
+            "role": "Encodes human cues #2 & #3 directly: horizontal vs. vertical line periodicity, straight right margin vs. ragged left edge, and bullet columns.",
+            "ops": [
+                "Detached haze-zeroed (thresh 0.30) + stroke-preserving isolated-speckle filter (>=2/9 neighbors; keeps 1-px strokes intact!)",
+                "Per-row & per-col 4-ch profiles on tight 128×128 ink bbox: [mean ink, max ink, soft 5th-pct coord, soft 95th-pct coord]",
+                "Two symmetric 1D ConvNets preserving 4 ordered spatial bins (NOT GAP) -> concat -> 128-d directional layout embedding",
+            ],
+            "why": "Zeroing background sigmoid haze snaps the ink bbox tightly to the text block without eroding thin 1-px strokes, giving clean margin & line-band signals.",
+        },
+        {
+            "id": "oh_roi_grid",
+            "name": "Ink-BBox CoordConv + 8×8 Spatial Grid (Stream 1)",
+            "short": "Ink-BBox 8×8 RoI Grid",
+            "kind": "Bottleneck",
+            "stage": "glance",
+            "scale": "1/16 → 8×8",
+            "in_shape": "S3/S4 + α_ink + (x_rel, y_rel)",
+            "out_shape": "Layout Vec [B, 256] + Aux [4]",
+            "params": roi_grid_params,
+            "role": "Preserves macro top/bottom and left/right spatial asymmetries (headers, dates, short paragraph-ending lines on the right) relative to the text block.",
+            "ops": [
+                "Gate S3/S4 features by α_ink (with 0.15 floor for faint ink) so surrounding desk/carpet contributes minimal noise",
+                "Append CoordConv (x_rel, y_rel) ∈ [-1, 1] normalized to the 2nd–98th percentile ink bounding box",
+                "Vectorized GPU grid_sample into 8×8 spatial grid (NOT GAP) -> 3×3 strided convs -> 256-d Layout Vec + Glance 4-way aux logits",
+            ],
+            "why": "Plain Global Average Pooling erases where ink sits on the page, making upright and 180° look identical. Text-block-relative 8×8 pooling keeps right-vs-left and top-vs-bottom layout structure intact.",
+        },
+        {
+            "id": "oh_crop_sampler",
+            "name": "Vectorized GPU Ink-Guided Crop Sampler + Fallback (Stream 2)",
+            "short": "GPU Ink Crop Sampler (K=12)",
+            "kind": "Attention Gate",
+            "stage": "detail",
+            "scale": "Native 1/1",
+            "in_shape": "Native RGB + α_ink",
+            "out_shape": "K=12 × [7, 192, 192]",
+            "params": 0,
+            "role": "100% vectorized GPU sampler extracting K=12 tightly zoomed native-resolution patches (zero CPU↔GPU round-trips) with explicit full-page fallback for faint pencil notes.",
+            "ops": [
+                "Tighter zoom window (base_r ∈ [0.065, 0.115] = 13–23% of page) -> ~2–4 crisp legible Hebrew lines per crop",
+                "6 interior dense-ink crops + 4 ink-block boundary crops (L/R/T/B edges) + 2 full-page strided fallback crops (+ 15% train random crops)",
+                "Single packed F.grid_sample on GPU + local isotropic ΔI_micro(σ=4) -> [B·12, 7, 192, 192] = [norm_RGB(3), ΔI_micro(3), α_ink(1)]",
+            ],
+            "why": "Tighter zoom preserves commas, periods, bullets, and cursive loops even on sparse pages, while packing norm_RGB in ch 0..2 keeps pretrained ConvNeXtV2 RGB filters 100% in-distribution from Step 0.",
+        },
+        {
+            "id": "oh_detail_cnn",
+            "name": "Shared Script Detail CNN · ConvNeXtV2-Atto + 2×2 Quad (Stream 2)",
+            "short": "Script Detail CNN (×12)",
+            "kind": "Encoder",
+            "stage": "detail",
+            "scale": "192×192",
+            "in_shape": "[B·12, 7, 192, 192]",
+            "out_shape": "[B, 12, 640]",
+            "params": detail_cnn_params,
+            "role": "Reads fine Hebrew cursive/print glyph asymmetry (ר/ד/ה/ח/ת roofs, ל ascenders, ק/ך/ן/ף/ץ descenders), low end-of-word punctuation, and right-side bullets.",
+            "ops": [
+                "Batched forward over all K=12 crops in one GPU call (bf16 on L4)",
+                "7-ch GatedExtraChannelStem ([norm_RGB -> pretrained rgb_conv, ΔI_micro + α_ink -> gated extra_conv]) + GAP (320) + 2×2 quad pool (320) = 640-d",
+                "Differential LR: 0.4× on pretrained ConvNeXtV2 bodies, 1.0× on fresh heads, 2.5× on extra gated stems; ZERO H/V flips",
+            ],
+            "why": "Feeding real norm_RGB to pretrained rgb_conv + micro-edge ΔI/α_ink to the gated stem with 2×2 quadrant pooling unlocks fast Hebrew letterform & punctuation learning.",
+        },
+        {
+            "id": "oh_mil_pool",
+            "name": "Gated Attention MIL Aggregator (+ Exact 4-Way TTA)",
+            "short": "Attention MIL (+ 4× TTA)",
+            "kind": "Bottleneck",
+            "stage": "detail",
+            "scale": "Set K=12",
+            "in_shape": "[B, 12, 640]",
+            "out_shape": "Detail Vec [B, 256] + Aux [4]",
+            "params": mil_pool_params,
+            "role": "Pools the K=12 crop representations with learned confidence weights so clear Hebrew words/punctuation dominate over numbers, doodles, or fallback background crops.",
+            "ops": [
+                "Ilse-style gated attention w_k = softmax(wᵀ (tanh(V h_k) ⊙ σ(U h_k))) over the K=12 crops",
+                "Weighted embedding sum -> 256-d Detail Vec + standalone Detail 4-way aux logits (logged separately for Glance vs Detail ablation)",
+                "Exact 4-way equivariant TTA when conf < 0.95: P_eq(c) = ¼ Σ_k P(model(rot_cw(x,k)) = (c − k) mod 4) (unit-tested on asymmetric L-arrow)",
+            ],
+            "why": "Attention MIL down-weights fallback or uninformative crops automatically, while sign-verified 4-way TTA eliminates class bias on borderline 0° vs 180° pages.",
+        },
+        {
+            "id": "oh_fusion",
+            "name": "Dual-Stream Fusion + Modality Dropout",
+            "short": "Fusion + Modality Drop",
+            "kind": "Decoder",
+            "stage": "fusion",
+            "scale": "Global",
+            "in_shape": "Margin[128] + Layout[256] + Detail[256]",
+            "out_shape": "Fused Vec [B, 256]",
+            "params": fusion_params,
+            "role": "Combines Glance layout/margin evidence with Detail script/punctuation evidence while preventing either stream from becoming a crutch during training.",
+            "ops": [
+                "Modality dropout during training: 30% drop Glance (forces Detail to solve justified/centered prose alone), 15% drop Detail (forces Glance to master layout/axis)",
+                "LayerNorm per stream + gated residual MLP (640 -> 384 -> 256)",
+                "Joint loss: L_CE(fused) + 0.5·L_CE(glance) + 0.5·L_CE(detail) + λ·L_mask(α_ink)",
+            ],
+            "why": "Without modality dropout, a joint network lazily relies on ragged-left RTL margins and fails on justified prose or centered poems. Dropping Glance 30% of the time guarantees a strong script reader.",
+        },
+        {
+            "id": "oh_head",
+            "name": "4-Way Orientation Head + Calibrated Confidence",
+            "short": "4-Way Head + Conf",
+            "kind": "Output Head",
+            "stage": "head",
+            "scale": "4-Class",
+            "in_shape": "Fused [B, 256]",
+            "out_shape": "rot_cw ∈ {0,90,180,270} + P[4]",
+            "params": head_params,
+            "role": "Predicts the clockwise correction rotation needed to make the page upright along with temperature-calibrated probabilities for safe downstream gating.",
+            "ops": [
+                "Linear(256 -> 4) logits -> temperature-scaled softmax P(0°, 90°, 180°, 270°)",
+                "Exposed in /v1/align & /v1/cutouts responses: orientation_deg, orientation_confidence, orientation_probs",
+                "Blank/unreadable guard: if α_ink foreground fraction < threshold, return 0° with low confidence",
+            ],
+            "why": "Explicit probabilities let callers inspect borderline cases and allow /v1/align to combine neural orientation with target-label length-barcode correlation when confidence < 0.90.",
+        },
+        {
+            "id": "oh_handoff",
+            "name": "Lossless Rotate Once → ORLI Pipeline",
+            "short": "Rotate Once → ORLI",
+            "kind": "Output Head",
+            "stage": "output",
+            "scale": "1/1",
+            "in_shape": "Raw RGB + rot_cw",
+            "out_shape": "Upright RGB → ORLI (1× Decode)",
+            "params": 0,
+            "role": "Applies lossless 90°/180°/270° transpose once before ORLI runs, replacing fragile aspect-ratio heuristics and eliminating multi-pass autoregressive retries.",
+            "ops": [
+                "Lossless PIL transpose to upright canonical orientation before ORLI preprocessing",
+                "In /v1/align: if neural conf < 0.90, tie-break top-2 orientations using target_labels barcode correlation",
+                "Total pre-ORLI latency: ~15–20 ms on NVIDIA L4 (bf16) vs ~300–600 ms per wasted ORLI decode",
+            ],
+            "why": "ORLI's baseline decoder and Viterbi seam carver always receive an upright Hebrew page on the very first pass, improving both accuracy and worst-case latency.",
+        },
+    ]
+
+    for n in nodes:
+        n["param_pct"] = pct(int(n["params"]))
+
+    edges = [
+        # Front-end + Glance Encoder
+        {"from": "oh_input", "to": "oh_rlum_prep", "kind": "main"},
+        {"from": "oh_rlum_prep", "to": "oh_glance_enc", "kind": "down"},
+        {"from": "oh_glance_enc", "to": "oh_alpha_head", "kind": "down"},
+        # Stream 1 (Glance Layout & Margins)
+        {"from": "oh_alpha_head", "to": "oh_margin_proj", "kind": "gate"},
+        {"from": "oh_alpha_head", "to": "oh_roi_grid", "kind": "gate"},
+        {"from": "oh_glance_enc", "to": "oh_roi_grid", "kind": "skip"},
+        # Stream 2 (Detail High-Res Script & Punctuation)
+        {"from": "oh_input", "to": "oh_crop_sampler", "kind": "cutout"},
+        {"from": "oh_alpha_head", "to": "oh_crop_sampler", "kind": "gate"},
+        {"from": "oh_crop_sampler", "to": "oh_detail_cnn", "kind": "cutout"},
+        {"from": "oh_detail_cnn", "to": "oh_mil_pool", "kind": "cutout"},
+        # Fusion & ORLI Handoff
+        {"from": "oh_margin_proj", "to": "oh_fusion", "kind": "up"},
+        {"from": "oh_roi_grid", "to": "oh_fusion", "kind": "up"},
+        {"from": "oh_mil_pool", "to": "oh_fusion", "kind": "cutout"},
+        {"from": "oh_fusion", "to": "oh_head", "kind": "head"},
+        {"from": "oh_head", "to": "oh_handoff", "kind": "head"},
+    ]
+
+    return {
+        "model_key": "orient_heb",
+        "name": "Orient Heb · Dual-Stream 4-Way Hebrew Orientation (Option B)",
+        "subtitle": (
+            f"Pre-ORLI Square Glance ({h}×{w}, 9-ch R_lum + Aux α_ink) + "
+            "Vectorized GPU Detail Crops (K=12: 6 int + 4 edge + 2 fallback)"
+        ),
+        "input_h": h,
+        "input_w": w,
+        "total_params": total_params,
+        "fp16_mb": round(total_params * 2 / (1024 * 1024), 1),
+        "nodes": nodes,
+        "edges": edges,
+    }
+
+
 @lru_cache(maxsize=24)
 def get_arch_spec(input_h: int = 384, input_w: int = 384, model_key: str = "stage2") -> dict:
+    if model_key == "orient_heb":
+        return describe_orient_heb_architecture(input_h=input_h, input_w=input_w)
     if model_key == "orli":
         return describe_orli_architecture(input_h=input_h, input_w=input_w)
     if model_key == "stage1":
@@ -1782,6 +2106,156 @@ def resolve_orli_snapshot_file(
     cand = (snaps_root / rel_path.lstrip("/")).resolve()
     if snaps_root not in cand.parents or not cand.is_file():
         raise FileNotFoundError(f"Snapshot file not found: {rel_path}")
+    if cand.suffix.lower() not in (".png", ".jpg", ".jpeg", ".json"):
+        raise ValueError("Unsupported file type")
+    return cand
+
+
+def list_orient_runs(runs_dir: Path = ORIENT_RUNS_DIR) -> list[dict]:
+    """List Orient Heb training runs under orient_heb/runs/."""
+    root = runs_dir.resolve()
+    if not root.is_dir():
+        return []
+    candidates: list[Path] = []
+    if (root / "config.json").is_file() or (root / "status.json").is_file():
+        candidates = [root]
+    else:
+        for child in root.iterdir():
+            if child.is_dir() and ((child / "config.json").is_file() or (child / "status.json").is_file()):
+                candidates.append(child)
+
+    out: list[dict] = []
+    for rdir in candidates:
+        cfg = _read_json_safe(rdir / "config.json") or {}
+        st = _read_json_safe(rdir / "status.json") or {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+        if not isinstance(st, dict):
+            st = {}
+        pid = st.get("pid")
+        is_remote = (rdir / "gcp_execution.json").is_file() or str(st.get("device") or "").startswith("cuda")
+        alive = True if is_remote else _pid_alive(pid)
+        raw_state = str(st.get("state") or "unknown")
+        effective_state = raw_state
+        if raw_state in ("running", "initializing") and not alive:
+            effective_state = "stopped_or_crashed"
+        snap_steps = _scan_snapshot_steps(rdir)
+        latest_val = st.get("latest_val") if isinstance(st.get("latest_val"), dict) else {}
+        step = int(st.get("step", 0))
+        total_steps = int(st.get("total_steps") or (cfg.get("args") or {}).get("steps") or 0)
+        prog = round(100.0 * step / max(1, total_steps), 1) if total_steps > 0 else 0.0
+        out.append(
+            {
+                "run_id": rdir.name,
+                "path": str(rdir),
+                "state": effective_state,
+                "raw_state": raw_state,
+                "pid": pid,
+                "pid_alive": alive,
+                "device": st.get("device") or cfg.get("device") or "unknown",
+                "precision": st.get("precision") or "fp32",
+                "glance_size": st.get("glance_size") or (cfg.get("model") or {}).get("glance_size") or 768,
+                "detail_size": st.get("detail_size") or (cfg.get("args") or {}).get("detail_size") or 1024,
+                "crop_size": st.get("crop_size") or (cfg.get("model") or {}).get("crop_size") or 192,
+                "step": step,
+                "total_steps": total_steps,
+                "progress_pct": prog,
+                "fused_acc": latest_val.get("fused_acc"),
+                "glance_acc": latest_val.get("glance_acc"),
+                "detail_acc": latest_val.get("detail_acc"),
+                "alpha_iou": latest_val.get("alpha_iou"),
+                "snapshot_steps": snap_steps,
+                "updated_at": float(st.get("updated_at") or 0.0),
+            }
+        )
+    out.sort(key=lambda r: (r["state"] == "running", r["updated_at"], r["run_id"]), reverse=True)
+    return out
+
+
+def get_orient_run_detail(
+    run_id: str,
+    runs_dir: Path = ORIENT_RUNS_DIR,
+    custom_run_path: str | None = None,
+) -> dict:
+    rdir = _resolve_run_dir(run_id, runs_dir=runs_dir, custom_run_path=custom_run_path)
+    cfg = _read_json_safe(rdir / "config.json") or {}
+    st = _read_json_safe(rdir / "status.json") or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    if not isinstance(st, dict):
+        st = {}
+    pid = st.get("pid")
+    is_remote = (rdir / "gcp_execution.json").is_file() or str(st.get("device") or "").startswith("cuda")
+    alive = True if is_remote else _pid_alive(pid)
+    raw_state = str(st.get("state") or "unknown")
+    effective_state = raw_state
+    if raw_state in ("running", "initializing") and not alive:
+        effective_state = "stopped_or_crashed"
+    step = int(st.get("step", 0))
+    total_steps = int(st.get("total_steps") or (cfg.get("args") or {}).get("steps") or 0)
+    prog = round(100.0 * step / max(1, total_steps), 1) if total_steps > 0 else 0.0
+    st = {**st, "effective_state": effective_state, "pid_alive": alive, "progress_pct": prog}
+
+    train_metrics: list[dict] = []
+    val_metrics: list[dict] = []
+    mpath = rdir / "metrics.jsonl"
+    if mpath.is_file():
+        for line in mpath.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            train_metrics.append({k: v for k, v in rec.items() if k != "val"})
+            if isinstance(rec.get("val"), dict):
+                val_metrics.append({"step": rec.get("step"), **rec["val"]})
+
+    snap_steps = _scan_snapshot_steps(rdir)
+    snap_idx = _read_json_safe(rdir / "snapshots" / "index.json") or {}
+    return {
+        "run_id": rdir.name,
+        "path": str(rdir),
+        "config": cfg,
+        "status": st,
+        "train_metrics": train_metrics,
+        "val_metrics": val_metrics,
+        "snapshot_steps": snap_steps,
+        "snapshot_entries": snap_idx.get("snapshots", []) if isinstance(snap_idx, dict) else [],
+    }
+
+
+def get_orient_run_snapshot(
+    run_id: str,
+    step: int,
+    runs_dir: Path = ORIENT_RUNS_DIR,
+    custom_run_path: str | None = None,
+) -> dict:
+    rdir = _resolve_run_dir(run_id, runs_dir=runs_dir, custom_run_path=custom_run_path)
+    sdir = rdir / "snapshots" / f"step_{int(step):06d}"
+    meta = _read_json_safe(sdir / "meta.json")
+    if not isinstance(meta, dict):
+        raise FileNotFoundError(f"Orient Heb snapshot step {step} not found")
+    return meta
+
+
+def resolve_orient_snapshot_file(
+    run_id: str,
+    rel_path: str,
+    runs_dir: Path = ORIENT_RUNS_DIR,
+    custom_run_path: str | None = None,
+) -> Path:
+    rdir = _resolve_run_dir(run_id, runs_dir=runs_dir, custom_run_path=custom_run_path)
+    snaps_root = (rdir / "snapshots").resolve()
+    rel_clean = rel_path.lstrip("/")
+    if rel_clean.startswith("snapshots/"):
+        rel_clean = rel_clean[len("snapshots/") :]
+    cand = (snaps_root / rel_clean).resolve()
+    if snaps_root not in cand.parents or not cand.is_file():
+        raise FileNotFoundError(f"Orient Heb snapshot file not found: {rel_path}")
     if cand.suffix.lower() not in (".png", ".jpg", ".jpeg", ".json"):
         raise ValueError("Unsupported file type")
     return cand
@@ -2807,8 +3281,16 @@ class Handler(BaseHTTPRequestHandler):
                 )
             if url.path == "/api/arch":
                 model_key = q.get("model", ["stage2"])[0]
-                default_h = "640" if model_key == "stage1" else ("1024" if model_key == "pipeline" else "384")
-                default_w = "480" if model_key == "stage1" else ("768" if model_key == "pipeline" else "384")
+                if model_key == "stage1":
+                    default_h, default_w = "640", "480"
+                elif model_key == "pipeline":
+                    default_h, default_w = "1024", "768"
+                elif model_key == "orli":
+                    default_h, default_w = "1920", "1440"
+                elif model_key == "orient_heb":
+                    default_h, default_w = "768", "768"
+                else:
+                    default_h, default_w = "384", "384"
                 h = int(q.get("h", [default_h])[0])
                 w = int(q.get("w", [default_w])[0])
                 return self.respond(200, get_arch_spec(h, w, model_key=model_key), "application/json; charset=utf-8")
@@ -2848,6 +3330,38 @@ class Handler(BaseHTTPRequestHandler):
                     {"image": _data_url(_cap_preview_img(image)), "label": loaded["label"]},
                     "application/json; charset=utf-8",
                 )
+            if url.path == "/api/orient_runs":
+                custom_dir = q.get("runs_dir", [None])[0]
+                rdir = _resolve_runs_root(custom_dir, default_dir=ORIENT_RUNS_DIR)
+                return self.respond(
+                    200,
+                    {"runs_dir": str(rdir), "runs": list_orient_runs(rdir)},
+                    "application/json; charset=utf-8",
+                )
+            if url.path.startswith("/api/orient_runs/"):
+                rest = url.path[len("/api/orient_runs/") :].strip("/")
+                parts = rest.split("/")
+                custom_dir = q.get("runs_dir", [None])[0]
+                custom_run = q.get("run_path", [None])[0]
+                rdir = _resolve_runs_root(custom_dir, default_dir=ORIENT_RUNS_DIR)
+                run_id = unquote(parts[0])
+                if len(parts) == 1:
+                    detail = get_orient_run_detail(run_id, runs_dir=rdir, custom_run_path=custom_run)
+                    return self.respond(200, detail, "application/json; charset=utf-8")
+                if len(parts) == 3 and parts[1] == "snapshot":
+                    step = int(parts[2])
+                    snap = get_orient_run_snapshot(run_id, step, runs_dir=rdir, custom_run_path=custom_run)
+                    return self.respond(200, snap, "application/json; charset=utf-8")
+                if len(parts) >= 3 and parts[1] == "files":
+                    rel = "/".join(parts[2:])
+                    fpath = resolve_orient_snapshot_file(run_id, rel, runs_dir=rdir, custom_run_path=custom_run)
+                    ext = fpath.suffix.lower()
+                    ctype = (
+                        "image/jpeg" if ext in (".jpg", ".jpeg")
+                        else ("image/png" if ext == ".png" else "application/json; charset=utf-8")
+                    )
+                    return self.respond(200, fpath.read_bytes(), ctype)
+                return self.respond(404, {"error": "Unknown Orient Heb run route"}, "application/json; charset=utf-8")
             if url.path == "/api/orli_runs":
                 custom_dir = q.get("runs_dir", [None])[0]
                 rdir = _resolve_runs_root(custom_dir, default_dir=ORLI_RUNS_DIR)

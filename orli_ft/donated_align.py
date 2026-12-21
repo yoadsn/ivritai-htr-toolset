@@ -47,6 +47,10 @@ DEFAULT_RUNS_DIR = Path(__file__).resolve().parent / "runs"
 
 # Available ORLI checkpoints for donated-sample evaluation & unlabeled line cutouts
 DONATED_MODEL_SPECS: dict[str, dict[str, Any]] = {
+    "v7b_final": {
+        "label": "ORLI v7b · Crisp Bleed · Final Step 1000",
+        "path": DEFAULT_RUNS_DIR / "orli-v7b-crisp-bleed-1000" / "checkpoints" / "latest.safetensors",
+    },
     "v6_final": {
         "label": "ORLI v6 · Calibrated R_lum + Multi-Scale Cutout · Final Step 1500 (Overall 99.4% · Heb 100.0% · Bleed 100% 0 FP · Mask F1 91.7%)",
         "path": DEFAULT_RUNS_DIR / "orli-v6-calibrated-1500" / "checkpoints" / "latest.safetensors",

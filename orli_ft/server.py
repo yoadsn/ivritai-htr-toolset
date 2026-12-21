@@ -214,6 +214,8 @@ def create_server(
                         mode=str(body.get("mode", "auto")),
                         poly_mode=str(body.get("poly_mode", "auto")),
                         rot_deg=_parse_rot_deg(body.get("rot_deg")),
+                        rot_cw_deg=_parse_rot_deg(body.get("rot_cw_deg")),
+                        orient_tta=str(body["orient_tta"]) if body.get("orient_tta") else None,
                         max_lines=max_lines,
                         include_crops=bool(body.get("include_crops", False)),
                         crop_style=str(body.get("crop_style", "dimmed")),
@@ -235,6 +237,8 @@ def create_server(
                         img_b64,
                         poly_mode=str(body.get("poly_mode", "auto")),
                         rot_deg=_parse_rot_deg(body.get("rot_deg")),
+                        rot_cw_deg=_parse_rot_deg(body.get("rot_cw_deg")),
+                        orient_tta=str(body["orient_tta"]) if body.get("orient_tta") else None,
                         max_lines=max_lines,
                         include_crops=bool(body.get("include_crops", True)),
                         crop_style=str(body.get("crop_style", "dimmed")),
@@ -265,6 +269,17 @@ def main(argv: list[str] | None = None) -> None:
         "--artifact",
         default=os.environ.get("ORLI_ARTIFACT_PATH", ""),
         help="Path to packaged artifact directory or .safetensors checkpoint (or set ORLI_ARTIFACT_PATH)",
+    )
+    p.add_argument(
+        "--orient-artifact",
+        default=os.environ.get("ORIENT_HEB_ARTIFACT_PATH", ""),
+        help="Optional path to OrientHebModel checkpoint dir/.safetensors (auto-detected if bundled under <artifact>/orient_heb)",
+    )
+    p.add_argument(
+        "--orient-tta",
+        default=os.environ.get("ORIENT_HEB_TTA_MODE", ""),
+        choices=["", "off", "auto", "detail", "full"],
+        help="OrientHebModel TTA mode (default: artifact manifest or auto)",
     )
     p.add_argument("--device", default=os.environ.get("ORLI_DEVICE", "auto"), help="auto|cuda|mps|cpu")
     p.add_argument("--precision", default=os.environ.get("ORLI_PRECISION", "bf16"), choices=["bf16", "fp32", "fp16"])
@@ -308,6 +323,8 @@ def main(argv: list[str] | None = None) -> None:
         device=args.device,
         precision=args.precision,
         max_lines=args.max_lines,
+        orient_checkpoint=args.orient_artifact or None,
+        orient_tta_mode=args.orient_tta or None,
     )
     if args.warmup:
         w_ms = pipe.warmup()

@@ -3,12 +3,29 @@
 import numpy as np
 
 
-PITCH = {"a4": 12.325 / 297, "a5": 9.425 / 210, "note": 7.975 / 76, "alternating": 0.029}
+PITCH = {"a4": 12.325 / 297, "a5": 9.425 / 210, "note": 7.975 / 76, "note_list": 7.975 / 76, "alternating": 0.029}
 PITCH.update({"list": 0.036, "prose_list": 0.036})
 
 
 def plan_list(rng, layout, n):
     """Keep the same marker convention and indentation throughout a region."""
+    if layout == "note_list":
+        # Close-up sticky-note numbered/bulleted list (3–6 items, optional 1-line title)
+        prose = int(rng.random() < 0.55) if n >= 4 else 0
+        max_items = max(2, min(6, n - prose))
+        count = int(rng.integers(min(3, max_items), max_items + 1))
+        gap = 0
+        start = int(rng.integers(max(1, n - count - prose + 1)))
+        left, right = rng.choice([[0.05, 0.95], [0.04, 0.72], [0.28, 0.96]])
+        rows = {start + i: (left, right, float(rng.uniform(0.35, 0.78))) for i in range(prose)}
+        markers = {}
+        style = str(rng.choice(["{}.", "{})", "({})", "-", "*", "•"]))
+        for i in range(count):
+            row = start + prose + i
+            rows[row] = (left, right, float(rng.uniform(0.42, 0.92)))
+            markers[row] = style.format(i + 1)
+        return rows, markers
+
     prose = int(rng.integers(2, 5)) if layout == "prose_list" else 0
     count = min(n - prose, int(rng.integers(3, 9)))
     gap = int(prose > 0 and n > prose + count and rng.random() < 0.45)

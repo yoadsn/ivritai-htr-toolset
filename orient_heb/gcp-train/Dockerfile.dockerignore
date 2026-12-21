@@ -1,0 +1,15 @@
+*
+!data/
+!data/1241-P*.wptt
+!hebrew-fonts.zip
+!0_p1.jpg
+!document_synth/
+!document_synth/**
+!orient_heb/
+!orient_heb/*.py
+!orient_heb/donated_orientations_2026_12.json
+!orient_heb/gcp-train/
+!orient_heb/gcp-train/entrypoint.py
+**/__pycache__/
+**/*.pyc
+orient_heb/runs/

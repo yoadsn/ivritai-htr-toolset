@@ -88,6 +88,8 @@ COPY orli_ft/seam_polygon.py /app/orli_ft/seam_polygon.py
 COPY orli_ft/pipeline.py /app/orli_ft/pipeline.py
 COPY orli_ft/server.py /app/orli_ft/server.py
 COPY orli_ft/core /app/orli_ft/core
+COPY orient_heb/__init__.py /app/orient_heb/__init__.py
+COPY orient_heb/model.py /app/orient_heb/model.py
 COPY LICENSE THIRD_PARTY_NOTICES.md /app/
 COPY LICENSES /app/LICENSES
 
@@ -110,6 +112,9 @@ DOCKERIGNORE_INFER = """# Generated inference-only context: never send training 
 !orli_ft/server.py
 !orli_ft/core/
 !orli_ft/core/**
+!orient_heb/
+!orient_heb/__init__.py
+!orient_heb/model.py
 !LICENSE
 !THIRD_PARTY_NOTICES.md
 !LICENSES/
@@ -223,6 +228,9 @@ def package_artifact(
     version: str = "6.0.0",
     dtype: str = "bf16",
     image_size: tuple[int, int] = (1920, 1440),
+    orient_checkpoint: str | Path | None = None,
+    orient_artifact_id: str | None = None,
+    orient_tta_mode: str = "auto",
 ) -> dict[str, Any]:
     """Export a clean, self-contained inference artifact directory from a trained checkpoint."""
     ckpt_path = Path(checkpoint)
@@ -274,6 +282,56 @@ def package_artifact(
         else 0
     )
 
+    orient_manifest: dict[str, Any] | None = None
+    if orient_checkpoint is not None and str(orient_checkpoint).strip():
+        from orient_heb.model import OrientHebModel
+
+        o_ckpt = Path(orient_checkpoint)
+        if not o_ckpt.exists():
+            raise FileNotFoundError(f"Orient Heb checkpoint not found: {o_ckpt}")
+        o_model = OrientHebModel.from_pretrained(o_ckpt, device="cpu")
+        o_model.eval()
+        o_out = out / "orient_heb"
+        o_out.mkdir(parents=True, exist_ok=True)
+        o_state = {
+            k: (
+                v.detach().to(device="cpu", dtype=target_dtype).contiguous()
+                if v.is_floating_point()
+                else v.detach().to(device="cpu").contiguous()
+            )
+            for k, v in o_model.state_dict().items()
+        }
+        o_id = orient_artifact_id
+        if not o_id:
+            p_res = o_ckpt.resolve()
+            if p_res.is_file():
+                p_res = p_res.parent
+            o_id = f"{p_res.parent.parent.name}/{p_res.name}" if p_res.parent.name == "checkpoints" else p_res.name
+        o_weights = o_out / "model.safetensors"
+        save_safetensors(
+            o_state,
+            str(o_weights),
+            metadata={
+                "orient_heb_config": json.dumps(o_model.config.to_dict()),
+                "artifact_id": str(o_id),
+                "weight_dtype": dtype.lower(),
+            },
+        )
+        _canonicalize_safetensors_header(o_weights)
+        (o_out / "config.json").write_text(json.dumps(o_model.config.to_dict(), indent=2), encoding="utf-8")
+        orient_manifest = {
+            "artifact_id": str(o_id),
+            "weights_file": "orient_heb/model.safetensors",
+            "weights_sha256": _sha256_file(o_weights),
+            "weights_size_mb": round(o_weights.stat().st_size / (1024 * 1024), 2),
+            "weight_dtype": "bfloat16" if target_dtype == torch.bfloat16 else "float32",
+            "tta_mode": str(orient_tta_mode),
+            "total_params": int(sum(p.numel() for p in o_model.parameters())),
+            "backbone_name": str(o_model.config.backbone_name),
+            "detail_backbone_name": str(o_model.config.detail_backbone_name),
+            "source_checkpoint": str(o_ckpt),
+        }
+
     manifest: dict[str, Any] = {
         "artifact_id": artifact_id,
         "version": version,
@@ -309,6 +367,8 @@ def package_artifact(
         },
         "provenance": provenance,
     }
+    if orient_manifest is not None:
+        manifest["orient_heb"] = orient_manifest
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     (out / "requirements-infer.txt").write_text(REQUIREMENTS_INFER, encoding="utf-8")
 
@@ -338,6 +398,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--artifact-id", default="orli-hebrew-v6-cutout")
     p.add_argument("--version", default="6.0.0")
     p.add_argument("--dtype", default="bf16", choices=["bf16", "fp32"], help="Saved tensor dtype (bf16 halves disk/cold-start size)")
+    p.add_argument("--orient-checkpoint", default="", help="Optional OrientHebModel checkpoint dir/.safetensors to bundle under <out>/orient_heb/")
+    p.add_argument("--orient-artifact-id", default="", help="Optional OrientHebModel artifact identifier")
+    p.add_argument("--orient-tta", default="auto", choices=["off", "auto", "detail", "full"], help="Default OrientHebModel TTA mode")
     args = p.parse_args(argv)
 
     manifest = package_artifact(
@@ -346,6 +409,9 @@ def main(argv: list[str] | None = None) -> None:
         artifact_id=args.artifact_id,
         version=args.version,
         dtype=args.dtype,
+        orient_checkpoint=args.orient_checkpoint or None,
+        orient_artifact_id=args.orient_artifact_id or None,
+        orient_tta_mode=args.orient_tta,
     )
     print(json.dumps(manifest, indent=2))
 

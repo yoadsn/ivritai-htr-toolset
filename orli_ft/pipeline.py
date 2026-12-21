@@ -75,7 +75,24 @@ def load_image(image_input: Image.Image | str | Path | bytes, *, apply_exif: boo
     return im.convert("RGB")
 
 
+def cw_to_ccw(rot_cw_deg: int) -> int:
+    """Convert clockwise rotation degrees {0, 90, 180, 270} to PIL CCW degrees."""
+    r = int(rot_cw_deg) % 360
+    if r not in (0, 90, 180, 270):
+        raise ValueError(f"Expected rotation multiple of 90°, got {rot_cw_deg!r}")
+    return (360 - r) % 360
+
+
+def ccw_to_cw(rot_ccw_deg: int) -> int:
+    """Convert PIL counter-clockwise rotation degrees {0, 90, 180, 270} to clockwise degrees."""
+    r = int(rot_ccw_deg) % 360
+    if r not in (0, 90, 180, 270):
+        raise ValueError(f"Expected rotation multiple of 90°, got {rot_ccw_deg!r}")
+    return (360 - r) % 360
+
+
 def apply_rotation(im: Image.Image, rot_deg: int) -> Image.Image:
+    """Rotate a PIL image counter-clockwise by ``rot_deg`` in {0, 90, 180, 270} (PIL convention)."""
     r = int(rot_deg) % 360
     if r == 90:
         return im.transpose(Image.Transpose.ROTATE_90)
@@ -84,6 +101,38 @@ def apply_rotation(im: Image.Image, rot_deg: int) -> Image.Image:
     if r == 270:
         return im.transpose(Image.Transpose.ROTATE_270)
     return im
+
+
+def build_orientation_metadata(
+    *,
+    rot_ccw_deg: int,
+    source: str,
+    input_size: tuple[int, int],
+    output_size: tuple[int, int],
+    exif_applied: bool,
+    orient_pred: dict[str, Any] | None = None,
+    model_id: str | None = None,
+    ms: float | None = None,
+) -> dict[str, Any]:
+    """Build explicit orientation correction metadata so consumers can rotate images to match output coords."""
+    ccw = int(rot_ccw_deg) % 360
+    cw = (360 - ccw) % 360
+    return {
+        "rot_cw_deg": cw,
+        "rot_ccw_deg": ccw,
+        "source": str(source),
+        "applied_to_output_coords": True,
+        "exif_applied": bool(exif_applied),
+        "input_size": [int(input_size[0]), int(input_size[1])],
+        "output_size": [int(output_size[0]), int(output_size[1])],
+        "confidence": float(orient_pred["confidence"]) if orient_pred is not None else None,
+        "probs_cw": dict(orient_pred["probs"]) if orient_pred is not None else None,
+        "tta_used": str(orient_pred["tta_used"]) if orient_pred is not None else None,
+        "is_blank": bool(orient_pred["is_blank"]) if orient_pred is not None else None,
+        "ink_fraction": float(orient_pred["ink_fraction"]) if orient_pred is not None else None,
+        "model_id": model_id if orient_pred is not None else None,
+        "ms": round(float(ms), 1) if ms is not None else None,
+    }
 
 
 def img_to_data_url(im: Image.Image, max_side: int = 960, quality: int = 86) -> str:
@@ -712,6 +761,7 @@ def align_predictions_to_target(
     mode: str = "auto",
     poly_mode: str = "auto",
     rot_deg: int = 0,
+    orientation: dict[str, Any] | None = None,
     model_id: str = "",
     uid: str = "",
 ) -> dict[str, Any]:
@@ -989,13 +1039,29 @@ def align_predictions_to_target(
     else:
         tier = "review"
 
+    rot_ccw = int(rot_deg) % 360
+    rot_cw = (360 - rot_ccw) % 360
+    orient_meta = (
+        dict(orientation)
+        if orientation is not None
+        else build_orientation_metadata(
+            rot_ccw_deg=rot_ccw,
+            source="manual" if rot_ccw != 0 else "none",
+            input_size=(oh, ow) if rot_ccw in (90, 270) else (ow, oh),
+            output_size=(ow, oh),
+            exif_applied=False,
+        )
+    )
+
     return {
         "schemaVersion": SCHEMA_ALIGNED,
         "uuid": uid,
         "sample_id": target_obj.get("id", ""),
         "model_key": model_id,
         "page_type": target_obj.get("page", {}).get("type", "note"),
-        "rot_deg": int(rot_deg),
+        "rot_deg": rot_ccw,
+        "rot_cw_deg": rot_cw,
+        "orientation": orient_meta,
         "image_size": [ow, oh],
         "n_regions": len(target_obj.get("regions", [])),
         "n_target_lines": M,
@@ -1031,6 +1097,7 @@ def build_unlabeled_cutouts_from_predictions(
     eos_reached: bool = True,
     poly_mode: str = "auto",
     rot_deg: int = 0,
+    orientation: dict[str, Any] | None = None,
     model_id: str = "",
     include_crops: bool = True,
     crop_style: str = "dimmed",
@@ -1039,6 +1106,7 @@ def build_unlabeled_cutouts_from_predictions(
     include_raw_preview: bool = False,
     preview_max_side: int = 1280,
     orli_ms: float | None = None,
+    orient_ms: float | None = None,
 ) -> dict[str, Any]:
     """Build ``line-cutouts/1.0`` output from raw ORLI baselines + α_ink mask (no page/areas)."""
     t_total0 = time.perf_counter()
@@ -1114,12 +1182,30 @@ def build_unlabeled_cutouts_from_predictions(
             images_out["ink_mask_tint"] = None
 
     post_ms = round((time.perf_counter() - t_total0) * 1000.0, 1)
-    total_ms = round((orli_ms or 0.0) + post_ms, 1)
+    orient_ms_val = round(float(orient_ms), 1) if orient_ms is not None else None
+    total_ms = round((orient_ms_val or 0.0) + (orli_ms or 0.0) + post_ms, 1)
+
+    rot_ccw = int(rot_deg) % 360
+    rot_cw = (360 - rot_ccw) % 360
+    orient_meta = (
+        dict(orientation)
+        if orientation is not None
+        else build_orientation_metadata(
+            rot_ccw_deg=rot_ccw,
+            source="manual" if rot_ccw != 0 else "none",
+            input_size=(oh, ow) if rot_ccw in (90, 270) else (ow, oh),
+            output_size=(ow, oh),
+            exif_applied=False,
+            ms=orient_ms_val,
+        )
+    )
 
     res: dict[str, Any] = {
         "schemaVersion": SCHEMA_CUTOUTS,
         "model_id": model_id,
-        "rot_deg": int(rot_deg),
+        "rot_deg": rot_ccw,
+        "rot_cw_deg": rot_cw,
+        "orientation": orient_meta,
         "image_size": [ow, oh],
         "eos_reached": bool(eos_reached),
         "n_lines": len(lines),
@@ -1129,6 +1215,7 @@ def build_unlabeled_cutouts_from_predictions(
         "has_ink_mask": alpha_np is not None,
         "line_step_px": round(float(np.median(local_steps)), 1) if local_steps else round(global_step_px, 1),
         "timing_ms": {
+            "orient": orient_ms_val,
             "orli_and_mask": round(orli_ms, 1) if orli_ms is not None else None,
             "viterbi": viterbi_ms,
             "crops": crops_ms,
@@ -1148,8 +1235,10 @@ def build_unlabeled_cutouts_from_predictions(
 class OrliPipeline:
     """Thread-safe unified inference pipeline for both alignment and unlabeled line cutouts.
 
-    Runs the exact same ``OrliModel`` checkpoint (ConvNeXtV2 + OrliHybridNeck + FusionDecoder
-    + InkMaskFPNHead) in a single forward pass, followed by CPU CC-aware Viterbi seam carving.
+    Optionally runs a standalone ``OrientHebModel`` pre-stage before ORLI to rotate
+    arbitrarily oriented (0°/90°/180°/270°) pages upright, and emits explicit orientation
+    correction metadata (``rot_cw_deg``, ``rot_deg`` / ``rot_ccw_deg``, ``orientation``)
+    so downstream consumers can rotate their image to match all output coordinates.
     """
 
     def __init__(
@@ -1161,6 +1250,10 @@ class OrliPipeline:
         image_size: tuple[int, int] = (1920, 1440),
         max_lines: int = 64,
         model_id: str | None = None,
+        orient_checkpoint: str | Path | None = None,
+        orient_tta_mode: str | None = None,
+        orient_detail_max_side: int = 1536,
+        orient_model_id: str | None = None,
     ) -> None:
         self.checkpoint = Path(checkpoint)
         self.device = pick_device(device)
@@ -1191,6 +1284,44 @@ class OrliPipeline:
         self.model.eval()
         self.eval_dtype = self._resolve_eval_dtype()
 
+        # Optional pre-ORLI OrientHebModel (explicit path or auto-discovered inside packaged artifact)
+        resolved_orient: Path | None = None
+        if orient_checkpoint is not None and str(orient_checkpoint).strip():
+            resolved_orient = Path(orient_checkpoint)
+        elif self.checkpoint.is_dir():
+            bundled = self.checkpoint / "orient_heb"
+            if (bundled / "model.safetensors").is_file():
+                resolved_orient = bundled
+
+        self.orient_checkpoint: Path | None = resolved_orient
+        self.orient_tta_mode: str = str(
+            orient_tta_mode
+            or (self.manifest.get("orient_heb") or {}).get("tta_mode")
+            or "auto"
+        )
+        self.orient_detail_max_side: int = int(orient_detail_max_side)
+        self.orient_model: Any | None = None
+        self.orient_model_id: str | None = None
+
+        if resolved_orient is not None:
+            from orient_heb.model import OrientHebModel
+
+            self.orient_model = OrientHebModel.from_pretrained(resolved_orient, device=self.device)
+            self.orient_model.eval()
+            if orient_model_id:
+                self.orient_model_id = str(orient_model_id)
+            elif isinstance(self.manifest.get("orient_heb"), dict) and self.manifest["orient_heb"].get("artifact_id"):
+                self.orient_model_id = str(self.manifest["orient_heb"]["artifact_id"])
+            else:
+                # Derive human-readable id (e.g. "orient-heb-v4-l4/best" from ".../orient-heb-v4-l4/checkpoints/best")
+                p_res = resolved_orient.resolve()
+                if p_res.is_file():
+                    p_res = p_res.parent
+                if p_res.parent.name == "checkpoints":
+                    self.orient_model_id = f"{p_res.parent.parent.name}/{p_res.name}"
+                else:
+                    self.orient_model_id = p_res.name
+
     def _resolve_eval_dtype(self) -> torch.dtype:
         if self.precision in ("fp32", "float32"):
             return torch.float32
@@ -1208,6 +1339,10 @@ class OrliPipeline:
     def has_ink_mask(self) -> bool:
         return bool(self.model.enable_ink_mask)
 
+    @property
+    def has_orient_heb(self) -> bool:
+        return self.orient_model is not None
+
     def runtime_info(self) -> dict[str, Any]:
         info: dict[str, Any] = {
             "model_id": self.model_id,
@@ -1219,8 +1354,13 @@ class OrliPipeline:
             "enable_ink_mask": self.has_ink_mask,
             "encoder_input_mode": str(self.model.config.encoder_input_mode),
             "mask_stem_mode": str(self.model.config.mask_stem_mode),
+            "has_orient_heb": self.has_orient_heb,
+            "orient_model_id": self.orient_model_id,
+            "orient_tta_mode": self.orient_tta_mode if self.has_orient_heb else None,
             "schemas": [SCHEMA_ALIGNED, SCHEMA_CUTOUTS],
         }
+        if self.orient_checkpoint is not None:
+            info["orient_checkpoint"] = str(self.orient_checkpoint)
         if self.device.type == "cuda" and torch.cuda.is_available():
             info["gpu_name"] = torch.cuda.get_device_name(self.device)
         if self.manifest:
@@ -1231,12 +1371,62 @@ class OrliPipeline:
         """Run one tiny synthetic warmup pass to compile CUDA/MPS kernels on startup."""
         t0 = time.perf_counter()
         dummy = Image.new("RGB", (640, 480), (248, 246, 240))
+        if self.orient_model is not None:
+            self.detect_orientation(dummy, tta_mode="off")
         self.infer_raw(dummy, max_lines=4, return_ink_mask=self.has_ink_mask)
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         elif self.device.type == "mps":
             torch.mps.synchronize()
         return round((time.perf_counter() - t0) * 1000.0, 1)
+
+    def detect_orientation(
+        self,
+        im: Image.Image,
+        *,
+        tta_mode: str | None = None,
+        detail_max_side: int | None = None,
+    ) -> dict[str, Any]:
+        """Thread-safe OrientHebModel 4-way orientation prediction on a PIL RGB image."""
+        if self.orient_model is None:
+            raise RuntimeError("OrientHebModel is not loaded on this OrliPipeline")
+        eff_tta = str(tta_mode or self.orient_tta_mode)
+        eff_side = int(detail_max_side or self.orient_detail_max_side)
+        with self._lock:
+            t0 = time.perf_counter()
+            pred = self.orient_model.predict_pil(
+                im,
+                detail_max_side=eff_side,
+                tta_mode=eff_tta,
+                eval_dtype=self.eval_dtype,
+            )
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            elif self.device.type == "mps":
+                torch.mps.synchronize()
+            pred["ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        return pred
+
+    @staticmethod
+    def _resolve_manual_rot_ccw(
+        rot_deg: int | None,
+        rot_cw_deg: int | None,
+    ) -> int | None:
+        if rot_deg is not None and rot_cw_deg is not None:
+            ccw_from_cw = cw_to_ccw(rot_cw_deg)
+            if (int(rot_deg) % 360) != ccw_from_cw:
+                raise ValueError(
+                    f"Conflicting rot_deg={rot_deg} (CCW) and rot_cw_deg={rot_cw_deg} (CW)"
+                )
+            return ccw_from_cw
+        if rot_deg is not None:
+            r = int(rot_deg) % 360
+            if r not in (0, 90, 180, 270):
+                raise ValueError(f"Expected rot_deg in {{0, 90, 180, 270}}, got {rot_deg!r}")
+            return r
+        if rot_cw_deg is not None:
+            return cw_to_ccw(rot_cw_deg)
+        return None
 
     def infer_raw(
         self,
@@ -1283,6 +1473,8 @@ class OrliPipeline:
         mode: str = "auto",
         poly_mode: str = "auto",
         rot_deg: int | None = None,
+        rot_cw_deg: int | None = None,
+        orient_tta: str | None = None,
         max_lines: int | None = None,
         include_crops: bool = False,
         crop_style: str = "dimmed",
@@ -1294,12 +1486,25 @@ class OrliPipeline:
         """Mode 1: Donated image + sample-page/1.0 target labels -> aligned labels JSON."""
         t0 = time.perf_counter()
         raw_im = load_image(image, apply_exif=apply_exif)
+        in_size = (int(raw_im.width), int(raw_im.height))
         ptype = str(target_labels.get("page", {}).get("type", "note"))
+        manual_rot = self._resolve_manual_rot_ccw(rot_deg, rot_cw_deg)
 
-        if rot_deg is None:
-            auto_rot = 90 if (raw_im.width > raw_im.height * 1.05 and ptype in ("full", "half")) else 0
+        orient_pred: dict[str, Any] | None = None
+        orient_ms: float | None = None
+        orient_source: str
+
+        if manual_rot is not None:
+            auto_rot = manual_rot
+            orient_source = "manual"
+        elif self.orient_model is not None:
+            orient_pred = self.detect_orientation(raw_im, tta_mode=orient_tta)
+            orient_ms = float(orient_pred["ms"])
+            auto_rot = int(orient_pred["pil_ccw_deg"])
+            orient_source = "orient_heb"
         else:
-            auto_rot = int(rot_deg) % 360
+            auto_rot = 90 if (raw_im.width > raw_im.height * 1.05 and ptype in ("full", "half")) else 0
+            orient_source = "heuristic"
 
         def _run_rot(r: int) -> tuple[Image.Image, dict[str, Any]]:
             im_r = apply_rotation(raw_im, r)
@@ -1309,8 +1514,8 @@ class OrliPipeline:
         im_use, pred = _run_rot(auto_rot)
         chosen_rot = auto_rot
 
-        # Auto-fix sideways portrait photos (e.g. vertical baselines > 48°)
-        if rot_deg is None and pred["polylines_px"]:
+        # Legacy sideways-photo heuristic ONLY when OrientHebModel is not loaded
+        if manual_rot is None and orient_pred is None and pred["polylines_px"]:
             angs = [
                 abs(math.degrees(math.atan2(pl[-1][1] - pl[0][1], pl[-1][0] - pl[0][0])))
                 for pl in pred["polylines_px"]
@@ -1335,6 +1540,17 @@ class OrliPipeline:
                 if best is not None:
                     _, chosen_rot, im_use, pred = best
 
+        orient_meta = build_orientation_metadata(
+            rot_ccw_deg=chosen_rot,
+            source=orient_source,
+            input_size=in_size,
+            output_size=(int(im_use.width), int(im_use.height)),
+            exif_applied=apply_exif,
+            orient_pred=orient_pred,
+            model_id=self.orient_model_id,
+            ms=orient_ms,
+        )
+
         al = align_predictions_to_target(
             im_use,
             pred["polylines_px"],
@@ -1343,19 +1559,40 @@ class OrliPipeline:
             mode=mode,
             poly_mode=poly_mode,
             rot_deg=chosen_rot,
+            orientation=orient_meta,
             model_id=self.model_id,
             uid=uid,
         )
 
         # Auto-detect 180-degree upside-down photos using negative barcode correlation
+        # When OrientHebModel is active and highly confident (>=0.90), trust neural orientation;
+        # allow barcode 180° rescue only on low-confidence / blank predictions or heuristic fallback.
+        allow_barcode_flip = (
+            manual_rot is None
+            and (
+                orient_pred is None
+                or bool(orient_pred["is_blank"])
+                or float(orient_pred["confidence"]) < 0.90
+            )
+        )
         if (
-            rot_deg is None
+            allow_barcode_flip
             and al["n_target_lines"] >= 3
             and float(al["metrics"]["length_corr"]) < -0.45
             and float(al["metrics"]["overall_confidence"]) < 0.78
         ):
             flip_rot = (chosen_rot + 180) % 360
             im_f, pred_f = _run_rot(flip_rot)
+            flip_meta = build_orientation_metadata(
+                rot_ccw_deg=flip_rot,
+                source="orient_heb+barcode_flip" if orient_pred is not None else "heuristic+barcode_flip",
+                input_size=in_size,
+                output_size=(int(im_f.width), int(im_f.height)),
+                exif_applied=apply_exif,
+                orient_pred=orient_pred,
+                model_id=self.orient_model_id,
+                ms=orient_ms,
+            )
             al_f = align_predictions_to_target(
                 im_f,
                 pred_f["polylines_px"],
@@ -1364,6 +1601,7 @@ class OrliPipeline:
                 mode=mode,
                 poly_mode=poly_mode,
                 rot_deg=flip_rot,
+                orientation=flip_meta,
                 model_id=self.model_id,
                 uid=uid,
             )
@@ -1380,6 +1618,7 @@ class OrliPipeline:
             al["images"] = render_ink_mask_previews(im_use, pred["ink_alpha"])
 
         al["timing_ms"] = {
+            "orient": round(orient_ms, 1) if orient_ms is not None else None,
             "orli_and_mask": pred["infer_ms"],
             "viterbi": al["viterbi_ms"],
             "total": round((time.perf_counter() - t0) * 1000.0, 1),
@@ -1392,6 +1631,8 @@ class OrliPipeline:
         *,
         poly_mode: str = "auto",
         rot_deg: int | None = None,
+        rot_cw_deg: int | None = None,
+        orient_tta: str | None = None,
         max_lines: int | None = None,
         include_crops: bool = True,
         crop_style: str = "dimmed",
@@ -1403,12 +1644,30 @@ class OrliPipeline:
     ) -> dict[str, Any]:
         """Mode 2: Unlabeled image (no page/areas/labels) -> ordered line cutouts JSON."""
         raw_im = load_image(image, apply_exif=apply_exif)
-        chosen_rot = 0 if rot_deg is None else (int(rot_deg) % 360)
+        in_size = (int(raw_im.width), int(raw_im.height))
+        manual_rot = self._resolve_manual_rot_ccw(rot_deg, rot_cw_deg)
+
+        orient_pred: dict[str, Any] | None = None
+        orient_ms: float | None = None
+        orient_source: str
+
+        if manual_rot is not None:
+            chosen_rot = manual_rot
+            orient_source = "manual"
+        elif self.orient_model is not None:
+            orient_pred = self.detect_orientation(raw_im, tta_mode=orient_tta)
+            orient_ms = float(orient_pred["ms"])
+            chosen_rot = int(orient_pred["pil_ccw_deg"])
+            orient_source = "orient_heb"
+        else:
+            chosen_rot = 0
+            orient_source = "heuristic"
+
         im_use = apply_rotation(raw_im, chosen_rot)
         pred = self.infer_raw(im_use, max_lines=max_lines, return_ink_mask=True)
 
-        # Auto-fix sideways unlabeled photos when median baseline angle is > 48°
-        if rot_deg is None and pred["polylines_px"]:
+        # Legacy sideways-photo heuristic ONLY when OrientHebModel is not loaded
+        if manual_rot is None and orient_pred is None and pred["polylines_px"]:
             angs = [
                 abs(math.degrees(math.atan2(pl[-1][1] - pl[0][1], pl[-1][0] - pl[0][0])))
                 for pl in pred["polylines_px"]
@@ -1419,6 +1678,17 @@ class OrliPipeline:
                 im_use = apply_rotation(raw_im, chosen_rot)
                 pred = self.infer_raw(im_use, max_lines=max_lines, return_ink_mask=True)
 
+        orient_meta = build_orientation_metadata(
+            rot_ccw_deg=chosen_rot,
+            source=orient_source,
+            input_size=in_size,
+            output_size=(int(im_use.width), int(im_use.height)),
+            exif_applied=apply_exif,
+            orient_pred=orient_pred,
+            model_id=self.orient_model_id,
+            ms=orient_ms,
+        )
+
         return build_unlabeled_cutouts_from_predictions(
             im_use,
             pred["polylines_px"],
@@ -1426,6 +1696,7 @@ class OrliPipeline:
             eos_reached=pred["eos_reached"],
             poly_mode=poly_mode,
             rot_deg=chosen_rot,
+            orientation=orient_meta,
             model_id=self.model_id,
             include_crops=include_crops,
             crop_style=crop_style,
@@ -1434,6 +1705,7 @@ class OrliPipeline:
             include_raw_preview=include_raw_preview,
             preview_max_side=preview_max_side,
             orli_ms=pred["infer_ms"],
+            orient_ms=orient_ms,
         )
 
 
@@ -1457,12 +1729,15 @@ def main(argv: list[str] | None = None) -> None:
     for name in ("align", "cutouts"):
         sp = sub.add_parser(name)
         sp.add_argument("--checkpoint", required=True, help="Path to .safetensors or packaged artifact dir")
+        sp.add_argument("--orient-checkpoint", default="", help="Optional path to OrientHebModel checkpoint dir or .safetensors")
+        sp.add_argument("--orient-tta", default="auto", choices=["off", "auto", "detail", "full"])
         sp.add_argument("--image", required=True, help="Path to input image")
         if name == "align":
             sp.add_argument("--target", required=True, help="Path to sample-page/1.0 JSON target labels")
             sp.add_argument("--mode", default="auto", choices=["auto", "1to1_dp", "prose_reflow", "index_zip"])
         sp.add_argument("--poly-mode", default="auto", choices=["auto", "geometric"])
-        sp.add_argument("--rot", default="auto", help="Rotation in degrees (auto|0|90|180|270)")
+        sp.add_argument("--rot", default="auto", help="PIL CCW rotation override in degrees (auto|0|90|180|270)")
+        sp.add_argument("--rot-cw", default="auto", help="Clockwise rotation override in degrees (auto|0|90|180|270)")
         sp.add_argument("--device", default="auto", help="auto|cuda|mps|cpu")
         sp.add_argument("--precision", default="bf16", choices=["bf16", "fp32", "fp16"])
         sp.add_argument("--include-crops", action="store_true")
@@ -1471,7 +1746,14 @@ def main(argv: list[str] | None = None) -> None:
 
     args = p.parse_args(argv)
     rot_deg = None if str(args.rot).lower() == "auto" else int(args.rot)
-    pipe = OrliPipeline(args.checkpoint, device=args.device, precision=args.precision)
+    rot_cw_deg = None if str(args.rot_cw).lower() == "auto" else int(args.rot_cw)
+    pipe = OrliPipeline(
+        args.checkpoint,
+        device=args.device,
+        precision=args.precision,
+        orient_checkpoint=args.orient_checkpoint or None,
+        orient_tta_mode=args.orient_tta,
+    )
 
     if args.cmd == "align":
         target_obj = json.loads(Path(args.target).read_text(encoding="utf-8"))
@@ -1481,6 +1763,7 @@ def main(argv: list[str] | None = None) -> None:
             mode=args.mode,
             poly_mode=args.poly_mode,
             rot_deg=rot_deg,
+            rot_cw_deg=rot_cw_deg,
             include_crops=bool(args.include_crops),
             crop_style=args.crop_style,
         )
@@ -1489,6 +1772,7 @@ def main(argv: list[str] | None = None) -> None:
             Path(args.image),
             poly_mode=args.poly_mode,
             rot_deg=rot_deg,
+            rot_cw_deg=rot_cw_deg,
             include_crops=bool(args.include_crops),
             crop_style=args.crop_style,
         )

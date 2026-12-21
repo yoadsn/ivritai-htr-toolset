@@ -1162,6 +1162,10 @@
     <button type="button" :class="{active: activeTab==='line-cutouts'}" @click="switchTab('line-cutouts')">
       Line Cutouts
     </button>
+    <button type="button" :class="{active: activeTab==='orient-train'}" @click="switchTab('orient-train')">
+      <span class="pulse-dot" x-show="orientDetail?.status?.effective_state === 'running'"></span>
+      Orient Heb Monitor
+    </button>
   </div>
 
   <div style="display:flex;gap:8px;align-items:center;font-size:12px;color:var(--muted)" x-show="activeTab==='synth'">
@@ -1184,6 +1188,9 @@
   </div>
   <div style="display:flex;gap:8px;align-items:center;font-size:12px;color:var(--muted)" x-show="activeTab==='line-cutouts'">
     <span>Unlabeled Image → Line Cutouts · Manual Tagging Basis (OrliPipeline)</span>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center;font-size:12px;color:var(--muted)" x-show="activeTab==='orient-train'">
+    <span>Orient Heb · Live Trajectory &amp; Spatial Module Visualizers (α_ink · Margins · Crops · MIL)</span>
   </div>
 </header>
 
@@ -1777,6 +1784,7 @@
         <button type="button" :class="{active: archModelKey==='stage1'}" @click="switchArchModel('stage1')">Stage 1 · InkRegionDetector (ConvNeXt-Tiny FPN)</button>
         <button type="button" :class="{active: archModelKey==='stage2'}" @click="switchArchModel('stage2')">Stage 2 · InkSep-UNet (Local 9-ch R_lum)</button>
         <button type="button" :class="{active: archModelKey==='orli'}" @click="switchArchModel('orli')">ORLI v6 · R_lum + Multi-Scale Cutout Head (Baselines + α_ink + Viterbi)</button>
+        <button type="button" :class="{active: archModelKey==='orient_heb'}" @click="switchArchModel('orient_heb')">Orient Heb · 4-Way Orientation (Glance + Detail)</button>
       </div>
       <div style="display:flex;align-items:center;gap:8px">
         <span style="font-size:12px;color:var(--muted)">Inspect shapes for size:</span>
@@ -1800,6 +1808,11 @@
           <button type="button" :class="{active: archInputSize==='1920x1440'}" @click="loadArch(1920, 1440)">1920×1440 (Released Base)</button>
           <button type="button" :class="{active: archInputSize==='1280x960'}" @click="loadArch(1280, 960)">1280×960 (Default Config)</button>
         </div>
+        <div class="seg" x-show="archModelKey==='orient_heb'">
+          <button type="button" :class="{active: archInputSize==='512x512'}" @click="loadArch(512, 512)">512×512 (Fast)</button>
+          <button type="button" :class="{active: archInputSize==='768x768'}" @click="loadArch(768, 768)">768×768 (Default)</button>
+          <button type="button" :class="{active: archInputSize==='1024x1024'}" @click="loadArch(1024, 1024)">1024×1024 (Hi-Res)</button>
+        </div>
       </div>
     </div>
 
@@ -1819,21 +1832,22 @@
     <!-- Visual Interactive Architecture Diagram -->
     <div class="card">
       <div class="section-title">
-        <span x-text="archModelKey === 'orli' ? 'ORLI v6 · Base ORLI + 9-ch R_lum Front-End & Multi-Scale rlum_ms Cutout Head (Click Any Module)' : (archModelKey === 'pipeline' ? 'Strategy 2 End-to-End Pipeline Flow (Click Any Stage)' : (archModelKey === 'stage1' ? 'Stage 1 Whole-Image InkRegionDetector (Click Any Module)' : 'Stage 2 Local InkSep-UNet Dataflow (Click Any Module)'))"></span>
+        <span x-text="archModelKey === 'orient_heb' ? 'Orient Heb · Dual-Stream 4-Way Orientation (Glance Layout + Native-Res Script Detail · Click Any Module)' : (archModelKey === 'orli' ? 'ORLI v6 · Base ORLI + 9-ch R_lum Front-End & Multi-Scale rlum_ms Cutout Head (Click Any Module)' : (archModelKey === 'pipeline' ? 'Strategy 2 End-to-End Pipeline Flow (Click Any Stage)' : (archModelKey === 'stage1' ? 'Stage 1 Whole-Image InkRegionDetector (Click Any Module)' : 'Stage 2 Local InkSep-UNet Dataflow (Click Any Module)')))"></span>
         <div style="display:flex;flex-wrap:wrap;gap:10px;font-weight:500;text-transform:none;letter-spacing:0">
           <span><span class="dot" style="background:#146b56"></span> Encoder / Skip</span>
           <span><span class="dot" style="background:#d97706"></span> Gate / ROI</span>
           <span><span class="dot" style="background:#7c3aed"></span> Global Context</span>
-          <span><span class="dot" style="background:#2563eb"></span> Decoder</span>
+          <span><span class="dot" style="background:#2563eb"></span> Decoder / Fusion</span>
           <span><span class="dot" style="background:#be185d"></span> Outputs</span>
           <span x-show="archModelKey==='orli'" style="color:#c2410c;font-weight:700"><span class="dot" style="background:#ea580c"></span> + Added to Base ORLI (v6 R_lum + rlum_ms Cutout)</span>
+          <span x-show="archModelKey==='orient_heb'" style="color:#c2410c;font-weight:700"><span class="dot" style="background:#ea580c"></span> Native-Res Script Detail Stream</span>
         </div>
       </div>
 
       <div class="arch-canvas-wrap">
-        <div class="arch-stage" :style="archModelKey==='orli' ? 'height:784px' : 'height:610px'">
+        <div class="arch-stage" :style="archModelKey==='orli' ? 'height:784px' : (archModelKey==='orient_heb' ? 'height:700px' : 'height:610px')">
           <!-- Static/dynamic SVG connection arrows -->
-          <div class="arch-svg-bg" :style="archModelKey==='orli' ? 'height:784px' : 'height:610px'" x-html="renderArchEdgesSvg()"></div>
+          <div class="arch-svg-bg" :style="archModelKey==='orli' ? 'height:784px' : (archModelKey==='orient_heb' ? 'height:700px' : 'height:610px')" x-html="renderArchEdgesSvg()"></div>
 
           <!-- Clickable HTML Module Cards -->
           <template x-for="n in (arch?.nodes || [])" :key="n.id">
@@ -1881,7 +1895,7 @@
         </div>
       </div>
 
-      <div class="section-title" style="margin-top:12px" x-text="archModelKey === 'orli' ? 'Role in Baseline & Order Prediction' : 'Role in Ink Separation'"></div>
+      <div class="section-title" style="margin-top:12px" x-text="archModelKey === 'orient_heb' ? 'Role in 4-Way Hebrew Orientation' : (archModelKey === 'orli' ? 'Role in Baseline & Order Prediction' : 'Role in Ink Separation')"></div>
       <p style="margin:0 0 10px;font-size:13px" x-text="selectedArchNode?.role"></p>
 
       <div class="section-title">Internal Operations</div>
@@ -2042,6 +2056,83 @@
             <strong style="color:var(--ink)">Decoded pixel sample:</strong>
             <span class="mono" x-text="orliDemoPixelSummary()"></span>
           </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Orient Heb Architecture Breakdown & Cue Mapping (shown below diagram when Orient Heb is selected) -->
+  <div class="orli-explainer-grid" x-show="archModelKey==='orient_heb'">
+    <div class="card">
+      <div class="section-title">
+        <span>1 · Human Cue Hierarchy → Dual-Stream Mapping</span>
+        <span class="mono">Glance → Detail</span>
+      </div>
+      <div class="orli-stage-stack">
+        <div class="orli-stage-box s-embed">
+          <div class="st-head">
+            <span>① Foreground Ink vs. Distractors</span>
+            <span class="st-shape">9-ch R_lum + Aux α_ink (1/4)</span>
+          </div>
+          <div class="st-body">Isotropic ΔI & R_lum flatten cast shadows; the 4-rotation auxiliary α_ink FPN suppresses ruling, grid paper, verso bleed, desks, and hands before any orientation decision is made.</div>
+        </div>
+        <div class="orli-stage-box s-dec">
+          <div class="st-head">
+            <span>② Horizontal vs. Vertical Axis & ③ RTL Margin Alignment</span>
+            <span class="st-shape">1D Projections + 8×8 Ink-BBox RoI</span>
+          </div>
+          <div class="st-body">Row/column α_ink profiles expose line bands ({0°,180°} vs {90°,270°}) plus straight right margin vs. ragged left edge; text-block-relative CoordConv 8×8 pooling preserves headers & paragraph tails without GAP collapse.</div>
+        </div>
+        <div class="orli-stage-box s-iter">
+          <div class="st-head">
+            <span>④ Punctuation & Bullets at Line Ends / Starts</span>
+            <span class="st-shape">4 Text-Block Boundary Crops (192×192)</span>
+          </div>
+          <div class="st-body">Edge crops sampled along all 4 sides of the α_ink bounding box capture low left-end periods/commas and right-start bullets/numbering at native ~45–60 px/line resolution.</div>
+        </div>
+        <div class="orli-stage-box s-local">
+          <div class="st-head">
+            <span>⑤ Hebrew Script Form (Roofs, Ascenders & Descenders)</span>
+            <span class="st-shape">6 Interior Crops → ConvNeXtV2-Atto + MIL</span>
+          </div>
+          <div class="st-body">Dense-ink interior crops read non-palindromic Hebrew cursive/print strokes (ר/ד/ה/ח/ת roofs, ל ascenders, ק/ך/ן/ף/ץ descenders), solving full-width justified prose, centered poetry, and 1–2 line notes.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">
+        <span>2 · Training Objective, Modality Dropout & Anti-Shortcut Design</span>
+        <span class="mono">Option B · ~8.18M Params</span>
+      </div>
+      <div class="orli-stage-stack">
+        <div class="orli-stage-box s-embed">
+          <div class="st-head">
+            <span>Multi-Task + Clean α_ink Supervision</span>
+            <span class="st-shape">4-Class CE + α_ink (IoU Logged)</span>
+          </div>
+          <div class="st-body"><span class="mono">L = L_CE(fused) + 0.5·L_CE(glance) + 0.5·L_CE(detail) + 1.0·(BCE+Dice)(α_ink) + 0.2·L_dist</span>. Every synthetic page is rotated uniformly across {0°, 90°, 180°, 270°}; Glance/Detail accuracies &amp; α_ink IoU are logged separately.</div>
+        </div>
+        <div class="orli-stage-box s-dec">
+          <div class="st-head">
+            <span>Modality Dropout + Faint-Ink Fallback</span>
+            <span class="st-shape">30% Drop Glance · 15% Drop Detail · K=12</span>
+          </div>
+          <div class="st-body">Dropping Stream 1 on 30% of steps forces Detail to solve justified/centered prose alone; 2 full-page fallback crops (+ 15% train random crops) prevent Detail collapse when α_ink misses faint pencil.</div>
+        </div>
+        <div class="orli-stage-box s-iter">
+          <div class="st-head">
+            <span>Anti-Shortcut &amp; Exact Equivariance</span>
+            <span class="st-shape">P_eq(c) = ¼ Σ_k P(rot_k(x) = (c − k) mod 4)</span>
+          </div>
+          <div class="st-body">Square letterbox kills W&gt;H leaks; soft 5th/95th quantile margin profiles on morphologically opened α_ink kill speck jitter; gated non-zero stem init keeps ΔI/R_lum gradients flowing; NEVER apply H/V flips.</div>
+        </div>
+        <div class="orli-stage-box s-local">
+          <div class="st-head">
+            <span>Frozen Real Gate &amp; Calibration Hygiene</span>
+            <span class="st-shape">45 Verified × 4 = 180 Frozen Gate</span>
+          </div>
+          <div class="st-body">Treat the 180 verified donated cases strictly as a frozen zero-shot/regression gate (no threshold or temperature tuning on it). Tune temperature T &amp; thresholds only on synth/dev splits or nested CV.</div>
         </div>
       </div>
     </div>
@@ -3959,6 +4050,307 @@
   </div>
 
 </section>
+
+<!-- ====================================================================== -->
+<!-- TAB 8: ORIENT HEB TRAINING MONITOR & SPATIAL MODULE VISUALIZERS        -->
+<!-- ====================================================================== -->
+<section x-show="activeTab==='orient-train'" x-cloak>
+  <div class="card" style="margin-bottom:12px">
+    <div class="run-bar">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;flex:1;min-width:260px">
+        <label style="font-size:12px;color:var(--muted);font-weight:600">Orient Heb Run:</label>
+        <select style="width:auto;min-width:260px;max-width:420px" x-model="orientRunId" @change="onSelectOrientRun()">
+          <option value="" x-show="!orientRuns.length">No runs found under orient_heb/runs/</option>
+          <template x-for="r in orientRuns" :key="r.run_id">
+            <option :value="r.run_id"
+                    x-text="r.run_id + ' · ' + r.state + ' · step ' + r.step + '/' + r.total_steps + (r.fused_acc != null ? ' · acc ' + (r.fused_acc*100).toFixed(1) + '%' : '')"></option>
+          </template>
+        </select>
+        <button type="button" class="btn" @click="refreshOrientRuns(false)">Refresh Now</button>
+        <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);cursor:pointer">
+          <input type="checkbox" x-model="orientAutoPoll"> Auto-poll (4s)
+        </label>
+        <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);cursor:pointer">
+          <input type="checkbox" x-model="orientFollowLatest"> Follow latest snapshot
+        </label>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px" x-show="orientDetail">
+        <span class="badge"
+              :style="orientDetail?.status?.effective_state==='running' ? 'background:#dcfce7;color:#166534;border-color:#86efac' : (orientDetail?.status?.effective_state==='completed' ? 'background:#e0f2fe;color:#075985;border-color:#7dd3fc' : 'background:#fef3c7;color:#92400e;border-color:#fcd34d')"
+              x-text="orientDetail?.status?.effective_state || 'unknown'"></span>
+        <span class="mono" style="font-size:12px;color:var(--muted)"
+              x-text="'Step ' + (orientDetail?.status?.step || 0) + ' / ' + (orientDetail?.status?.total_steps || 0) + ' (' + (orientDetail?.status?.progress_pct || 0) + '%)'"></span>
+        <span class="mono" style="font-size:12px;color:var(--muted)"
+              x-text="(orientDetail?.status?.device || '') + ' · ' + (orientDetail?.status?.glance_size || 512) + 'px / ' + (orientDetail?.status?.crop_size || 160) + 'px'"></span>
+      </div>
+    </div>
+
+    <div x-show="orientError" style="margin-top:8px;color:#b91c1c;font-size:12.5px" x-text="orientError"></div>
+
+    <!-- Live KPI Row -->
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;margin-top:10px" x-show="orientDetail">
+      <div style="background:var(--panel-alt);border:1px solid var(--line);border-radius:8px;padding:8px 10px">
+        <div style="font-size:11px;color:var(--muted);font-weight:600">Fused Val Acc</div>
+        <div class="mono" style="font-size:19px;font-weight:800;color:#0f766e"
+             x-text="orientLatestVal?.fused_acc != null ? (orientLatestVal.fused_acc * 100).toFixed(1) + '%' : '—'"></div>
+      </div>
+      <div style="background:var(--panel-alt);border:1px solid var(--line);border-radius:8px;padding:8px 10px">
+        <div style="font-size:11px;color:var(--muted);font-weight:600">Glance-Only Acc</div>
+        <div class="mono" style="font-size:19px;font-weight:800;color:#0284c7"
+             x-text="orientLatestVal?.glance_acc != null ? (orientLatestVal.glance_acc * 100).toFixed(1) + '%' : '—'"></div>
+      </div>
+      <div style="background:var(--panel-alt);border:1px solid var(--line);border-radius:8px;padding:8px 10px">
+        <div style="font-size:11px;color:var(--muted);font-weight:600">Detail-Only Acc</div>
+        <div class="mono" style="font-size:19px;font-weight:800;color:#ea580c"
+             x-text="orientLatestVal?.detail_acc != null ? (orientLatestVal.detail_acc * 100).toFixed(1) + '%' : '—'"></div>
+      </div>
+      <div style="background:var(--panel-alt);border:1px solid var(--line);border-radius:8px;padding:8px 10px">
+        <div style="font-size:11px;color:var(--muted);font-weight:600">Aux α_ink IoU</div>
+        <div class="mono" style="font-size:19px;font-weight:800;color:#7c3aed"
+             x-text="orientLatestVal?.alpha_iou != null ? (orientLatestVal.alpha_iou * 100).toFixed(1) + '%' : '—'"></div>
+      </div>
+      <div style="background:var(--panel-alt);border:1px solid var(--line);border-radius:8px;padding:8px 10px">
+        <div style="font-size:11px;color:var(--muted);font-weight:600">Per-Angle (0/90/180/270)</div>
+        <div class="mono" style="font-size:12.5px;font-weight:700;color:var(--ink);margin-top:4px"
+             x-text="orientLatestVal?.per_deg_acc ? ['0','90','180','270'].map(d => d + '°:' + Math.round((orientLatestVal.per_deg_acc[d]||0)*100) + '%').join(' ') : '—'"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Trajectory Charts Row -->
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:12px;margin-bottom:12px" x-show="orientDetail">
+    <div class="card">
+      <div class="section-title">
+        <span>Validation Accuracy &amp; α_ink IoU Trajectory (Glance vs Detail vs Fused)</span>
+        <div style="display:flex;gap:8px;font-size:11px;font-weight:600;text-transform:none;letter-spacing:0">
+          <span style="color:#0f766e">● Fused</span>
+          <span style="color:#0284c7">● Glance</span>
+          <span style="color:#ea580c">● Detail</span>
+          <span style="color:#7c3aed">┄ α_ink IoU</span>
+        </div>
+      </div>
+      <div x-html="renderOrientAccChartSvg()"></div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">
+        <span>Training Loss Breakdown</span>
+        <div style="display:flex;gap:8px;font-size:11px;font-weight:600;text-transform:none;letter-spacing:0">
+          <span style="color:#0f766e">● CE Fused</span>
+          <span style="color:#0284c7">● CE Glance</span>
+          <span style="color:#ea580c">● CE Detail</span>
+          <span style="color:#7c3aed">● Mask</span>
+        </div>
+      </div>
+      <div x-html="renderOrientLossChartSvg()"></div>
+    </div>
+  </div>
+
+  <!-- Spatial Module Visualizers -->
+  <div class="card" x-show="orientDetail">
+    <div class="section-title" style="flex-wrap:wrap;gap:8px">
+      <span>Spatially-Mappable Module Visualizers (Debug Trajectory Across Training Steps)</span>
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;text-transform:none;letter-spacing:0">
+        <span style="font-size:12px;color:var(--muted)" x-show="!orientSnapSteps.length">Waiting for first validation snapshot…</span>
+        <template x-if="orientSnapSteps.length">
+          <div style="display:flex;align-items:center;gap:6px">
+            <span class="mono" style="font-size:12px;font-weight:700" x-text="'Snapshot Step ' + (orientSnapStep ?? '—')"></span>
+            <input type="range" min="0" :max="Math.max(0, orientSnapSteps.length - 1)"
+                   :value="Math.max(0, orientSnapSteps.indexOf(orientSnapStep))"
+                   @input="selectOrientSnapByIndex(Number($event.target.value))"
+                   style="width:160px">
+            <div style="display:flex;gap:4px;flex-wrap:wrap">
+              <template x-for="st in orientSnapSteps.slice(-6)" :key="st">
+                <button type="button" class="chip-btn" :class="{active: orientSnapStep === st}"
+                        @click="loadOrientSnapshot(st, false)" x-text="'s' + st"></button>
+              </template>
+            </div>
+          </div>
+        </template>
+      </div>
+    </div>
+
+    <!-- Probe Picker -->
+    <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px" x-show="orientCurrentSnap?.probes?.length">
+      <template x-for="p in (orientCurrentSnap?.probes || [])" :key="p.id">
+        <button type="button" class="chip-btn" :class="{active: orientProbeId === p.id}"
+                @click="orientProbeId = p.id"
+                :style="p.correct_fused ? 'border-color:#86efac' : 'border-color:#fca5a5'">
+          <span x-text="(p.correct_fused ? '✓ ' : '✗ ') + (p.monitor_only ? '[REAL] ' : '') + p.id + ' · GT ' + p.gt_cw_deg + '° → ' + p.pred_fused_cw + '°' + (p.alpha_iou != null ? ' (IoU ' + Math.round(p.alpha_iou*100) + '%)' : '')"></span>
+        </button>
+      </template>
+    </div>
+
+    <!-- Active Probe Spatial Panels -->
+    <template x-if="orientActiveProbe">
+      <div>
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;background:var(--panel-alt);border:1px solid var(--line);border-radius:8px;margin-bottom:10px;font-size:12px">
+          <div>
+            <strong class="mono" x-text="orientActiveProbe.name"></strong>
+            <span style="margin-left:8px;color:var(--muted)"
+                  x-text="'GT: ' + orientActiveProbe.gt_cw_deg + '° CW · α_ink IoU: ' + (orientActiveProbe.alpha_iou != null ? (orientActiveProbe.alpha_iou*100).toFixed(1) + '%' : 'N/A (real monitor)') + ' · ink frac: ' + (orientActiveProbe.ink_fraction*100).toFixed(2) + '%'"></span>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center">
+            <span class="badge" :style="orientActiveProbe.correct_fused ? 'background:#dcfce7;color:#166534' : 'background:#fee2e2;color:#991b1b'"
+                  x-text="'Fused: ' + orientActiveProbe.pred_fused_cw + '°'"></span>
+            <span class="badge" :style="orientActiveProbe.correct_glance ? 'background:#e0f2fe;color:#075985' : 'background:#fee2e2;color:#991b1b'"
+                  x-text="'Glance: ' + orientActiveProbe.pred_glance_cw + '°'"></span>
+            <span class="badge" :style="orientActiveProbe.correct_detail ? 'background:#ffedd5;color:#9a3412' : 'background:#fee2e2;color:#991b1b'"
+                  x-text="'Detail: ' + orientActiveProbe.pred_detail_cw + '°'"></span>
+          </div>
+        </div>
+
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:10px;margin-bottom:10px">
+          <!-- Panel 1: Aux α_ink Mask Overlay / Error Map -->
+          <div style="background:var(--panel-alt);border:1px solid var(--line);border-radius:8px;padding:8px">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:11.5px;font-weight:700">
+              <span>1 · Aux α_ink Mask + Ink BBox</span>
+              <div class="seg" style="font-size:10.5px">
+                <button type="button" :class="{active: orientAlphaView==='overlay'}" @click="orientAlphaView='overlay'">Overlay</button>
+                <button type="button" :class="{active: orientAlphaView==='err'}" @click="orientAlphaView='err'">TP/FP/FN</button>
+              </div>
+            </div>
+            <img :src="orientFileUrl(orientAlphaView==='err' ? orientActiveProbe.files.alpha_err : orientActiveProbe.files.alpha_overlay)"
+                 @click="openOrientInspector(orientAlphaView==='err' ? orientActiveProbe.files.alpha_err : orientActiveProbe.files.alpha_overlay)"
+                 style="width:100%;border-radius:6px;cursor:zoom-in;display:block" alt="α_ink spatial mask">
+            <div style="font-size:11px;color:var(--muted);margin-top:5px">
+              Cyan = predicted foreground α_ink · Amber = 2nd–98th pct ink bbox · Toggle TP/FP/FN to spot leaked ruling/bleed (red) or missed faint strokes (blue).
+            </div>
+          </div>
+
+          <!-- Panel 2: 1D Quantile Margin Profiles -->
+          <div style="background:var(--panel-alt);border:1px solid var(--line);border-radius:8px;padding:8px">
+            <div style="font-size:11.5px;font-weight:700;margin-bottom:6px">2 · 1D Quantile Margin &amp; Axis Profiles</div>
+            <img :src="orientFileUrl(orientActiveProbe.files.margins)"
+                 @click="openOrientInspector(orientActiveProbe.files.margins)"
+                 style="width:100%;border-radius:6px;cursor:zoom-in;display:block" alt="1D quantile margin profiles">
+            <div style="font-size:11px;color:var(--muted);margin-top:5px">
+              Morphologically opened α_ink inside ink bbox · Green/Orange dots = soft 5th/95th pct row margins · Side/top bars = row/col ink density.
+            </div>
+          </div>
+
+          <!-- Panel 3: Ink-Guided Crop Boxes + MIL Weights -->
+          <div style="background:var(--panel-alt);border:1px solid var(--line);border-radius:8px;padding:8px">
+            <div style="font-size:11.5px;font-weight:700;margin-bottom:6px">3 · K=12 Crop Boxes + MIL Attention Weights</div>
+            <img :src="orientFileUrl(orientActiveProbe.files.crops_overlay)"
+                 @click="openOrientInspector(orientActiveProbe.files.crops_overlay)"
+                 style="width:100%;border-radius:6px;cursor:zoom-in;display:block" alt="Crop boxes weighted by MIL attention">
+            <div style="font-size:11px;color:var(--muted);margin-top:5px">
+              Teal = 6 interior ink peaks · Orange = 4 L/R/T/B edge crops · Slate = 2 fallback crops · Border thickness scales with MIL attention w_k.
+            </div>
+          </div>
+
+          <!-- Panel 4: Stream Probability Comparison -->
+          <div style="background:var(--panel-alt);border:1px solid var(--line);border-radius:8px;padding:8px;display:flex;flex-direction:column;justify-content:space-between">
+            <div>
+              <div style="font-size:11.5px;font-weight:700;margin-bottom:8px">4 · Stream Orientation Probabilities (GT = <span x-text="orientActiveProbe.gt_cw_deg + '°'"></span>)</div>
+              <template x-for="stream in [{k:'fused_probs', lbl:'Fused', col:'#0f766e'}, {k:'glance_probs', lbl:'Glance (Layout)', col:'#0284c7'}, {k:'detail_probs', lbl:'Detail (Script)', col:'#ea580c'}]" :key="stream.k">
+                <div style="margin-bottom:10px">
+                  <div style="font-size:11px;font-weight:700;margin-bottom:3px" :style="'color:' + stream.col" x-text="stream.lbl"></div>
+                  <template x-for="deg in ['0','90','180','270']" :key="deg">
+                    <div style="display:grid;grid-template-columns:40px 1fr 44px;align-items:center;gap:6px;margin-bottom:3px;font-size:11px">
+                      <span class="mono" :style="Number(deg)===orientActiveProbe.gt_cw_deg ? 'font-weight:800;color:#15803d' : 'color:var(--muted)'"
+                            x-text="deg + '°' + (Number(deg)===orientActiveProbe.gt_cw_deg ? '★' : '')"></span>
+                      <div style="height:8px;background:#e2e8f0;border-radius:4px;overflow:hidden">
+                        <div :style="'height:100%;border-radius:4px;background:' + stream.col + ';width:' + Math.round(((orientActiveProbe[stream.k]||{})[deg]||0)*100) + '%'"></div>
+                      </div>
+                      <span class="mono" style="text-align:right" x-text="Math.round(((orientActiveProbe[stream.k]||{})[deg]||0)*100) + '%'"></span>
+                    </div>
+                  </template>
+                </div>
+              </template>
+            </div>
+            <div style="font-size:11px;color:var(--muted);border-top:1px solid var(--line);padding-top:6px">
+              Compare Glance vs. Detail directly per probe to verify whether Detail resolves justified/hard layouts where Glance is uncertain.
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom Full-Width Strip: K=12 ΔI_RGB Crops + MIL Weights -->
+        <div style="background:var(--panel-alt);border:1px solid var(--line);border-radius:8px;padding:8px">
+          <div style="font-size:11.5px;font-weight:700;margin-bottom:6px">
+            5 · Native-Res ΔI_RGB Crops Fed to Script Detail CNN + MIL Attention Weight Bars
+          </div>
+          <img :src="orientFileUrl(orientActiveProbe.files.crops_strip)"
+               @click="openOrientInspector(orientActiveProbe.files.crops_strip)"
+               style="width:100%;border-radius:6px;cursor:zoom-in;display:block" alt="Detail CNN input crops contact sheet">
+        </div>
+
+        <!-- Panel 6: Training-Only Aux Hebrew+Digit Character Presence Debugger (37 chars incl. ך ם ן ף ץ + 0–9) -->
+        <template x-if="orientActiveProbe.char_probe && orientCurrentSnap?.char_vocab">
+          <div style="background:var(--panel-alt);border:1px solid var(--line);border-radius:8px;padding:10px;margin-top:10px">
+            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
+              <div style="font-size:11.5px;font-weight:700">
+                6 · Aux Hebrew+Digit Character Presence Debugger (37 chars incl. ך ם ן ף ץ + 0–9)
+                <span class="mono" style="font-weight:500;color:var(--muted);margin-left:6px"
+                      x-show="orientCharMode==='top_upright'"
+                      x-text="'· Crop: ' + (orientActiveProbe.char_probe.top_crop_label || '')"></span>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:11px">
+                <div style="display:flex;gap:4px">
+                  <button type="button" class="chip-btn" :class="{active: orientCharMode==='top_upright'}"
+                          @click="orientCharMode='top_upright'">Top Crop (Upright)</button>
+                  <button type="button" class="chip-btn" :class="{active: orientCharMode==='page_upright'}"
+                          @click="orientCharMode='page_upright'">All Crops Max (Upright)</button>
+                  <button type="button" class="chip-btn" :class="{active: orientCharMode==='page_raw'}"
+                          @click="orientCharMode='page_raw'">Raw Input (Rot Reject)</button>
+                </div>
+                <label style="display:flex;align-items:center;gap:5px;color:var(--muted)">
+                  <span>Thresh:</span>
+                  <input type="range" min="0.05" max="0.95" step="0.05" x-model.number="orientCharThresh" style="width:92px">
+                  <span class="mono" style="font-weight:700;color:var(--ink);min-width:30px" x-text="Number(orientCharThresh).toFixed(2)"></span>
+                </label>
+              </div>
+            </div>
+
+            <!-- Legend + Live Counts -->
+            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;font-size:11px;margin-bottom:8px">
+              <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+                <span style="padding:2px 6px;border-radius:4px;background:#dcfce7;border:1px solid #16a34a;color:#14532d;font-weight:700"
+                      x-text="'TP: ' + orientCharStats.tp"></span>
+                <span style="padding:2px 6px;border-radius:4px;background:#fee2e2;border:1px solid #dc2626;color:#7f1d1d;font-weight:700"
+                      x-text="'FP: ' + orientCharStats.fp"></span>
+                <span style="padding:2px 6px;border-radius:4px;background:#fef3c7;border:1px solid #d97706;color:#78350f;font-weight:700"
+                      x-text="'FN: ' + orientCharStats.fn"></span>
+                <span style="padding:2px 6px;border-radius:4px;background:#f1f5f9;border:1px solid #cbd5e1;color:#475569;font-weight:600"
+                      x-text="'TN: ' + orientCharStats.tn"></span>
+                <template x-if="orientCharStats.hasGt">
+                  <span class="mono" style="color:var(--ink);font-weight:700"
+                        x-text="'F1 ' + (orientCharStats.f1*100).toFixed(1) + '% · P ' + (orientCharStats.prec*100).toFixed(0) + '% · R ' + (orientCharStats.rec*100).toFixed(0) + '%'"></span>
+                </template>
+                <template x-if="!orientCharStats.hasGt">
+                  <span class="mono" style="color:#0369a1;font-weight:600"
+                        x-text="'Real monitor probe (no synth char GT) · Firing ≥ thresh: ' + orientCharStats.fired + '/37'"></span>
+                </template>
+              </div>
+              <span class="mono" style="color:var(--muted)"
+                    x-show="orientActiveProbe.char_probe.crop_f1 != null"
+                    x-text="'All-12-crops micro F1@0.45: ' + Math.round((orientActiveProbe.char_probe.crop_f1||0)*100) + '%'"></span>
+            </div>
+
+            <!-- Horizontal 37-Char Table -->
+            <div style="overflow-x:auto;padding-bottom:2px">
+              <table style="border-collapse:separate;border-spacing:3px;width:100%;table-layout:fixed;min-width:980px">
+                <tbody>
+                  <tr>
+                    <template x-for="cell in orientCharCells" :key="cell.idx">
+                      <td :title="cell.ch + ' · p=' + (cell.prob*100).toFixed(1) + '% · ' + cell.status"
+                          :style="'text-align:center;padding:4px 1px;border-radius:5px;border:1px solid ' + cell.border + ';background:' + cell.bg + ';color:' + cell.fg">
+                        <div style="font-size:14px;font-weight:800;line-height:1.15" x-text="cell.ch"></div>
+                        <div class="mono" style="font-size:9.5px;line-height:1.15;margin-top:2px" x-text="Math.round(cell.prob*100)"></div>
+                        <div class="mono" style="font-size:8.5px;font-weight:700;opacity:0.85;margin-top:1px" x-text="cell.tag"></div>
+                      </td>
+                    </template>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </template>
+      </div>
+    </template>
+  </div>
+</section>
 </div>
 
 <script>
@@ -4040,6 +4432,28 @@ const ARCH_LAYOUT_ORLI = {
   orli_cutout_stem:    { x: 16,  y: 526, w: 218, h: 92 },
   orli_cutout_fpn:     { x: 278, y: 526, w: 238, h: 96 },
   orli_cutout_viterbi: { x: 278, y: 666, w: 508, h: 84 },
+};
+
+const ARCH_LAYOUT_ORIENT_HEB = {
+  // Left column: Input + Isotropic R_lum Prep + 4-Rot Glance Backbone + Aux α_ink Mask Head
+  oh_input:        { x: 16,  y: 20,  w: 218, h: 74 },
+  oh_rlum_prep:    { x: 16,  y: 128, w: 218, h: 80 },
+  oh_glance_enc:   { x: 16,  y: 244, w: 218, h: 92 },
+  oh_alpha_head:   { x: 16,  y: 374, w: 218, h: 92 },
+
+  // Middle column (top): Stream 1 · Glance Layout & Margins
+  oh_margin_proj:  { x: 282, y: 42,  w: 240, h: 92 },
+  oh_roi_grid:     { x: 282, y: 166, w: 240, h: 98 },
+
+  // Middle column (bottom): Stream 2 · High-Res Script Detail
+  oh_crop_sampler: { x: 282, y: 344, w: 240, h: 94 },
+  oh_detail_cnn:   { x: 282, y: 468, w: 240, h: 88 },
+  oh_mil_pool:     { x: 282, y: 586, w: 240, h: 82 },
+
+  // Right column: Dual-Stream Fusion + 4-Way Head + ORLI Handoff
+  oh_fusion:       { x: 568, y: 214, w: 234, h: 96 },
+  oh_head:         { x: 568, y: 364, w: 234, h: 96 },
+  oh_handoff:      { x: 568, y: 514, w: 234, h: 96 },
 };
 
 const ORLI_IMG_CACHE = new Map();
@@ -4481,6 +4895,22 @@ function inkSepApp() {
     archModelKey: 'pipeline',
     archInputSize: '1024x768',
     selectedArchNodeId: 'pipe_stage1',
+
+    // ===== Orient Heb Training Monitor State =====
+    orientRuns: [],
+    orientRunId: '',
+    orientDetail: null,
+    orientSnapSteps: [],
+    orientSnapStep: null,
+    orientCurrentSnap: null,
+    orientProbeId: 'p00',
+    orientCharThresh: 0.45,
+    orientCharMode: 'top_upright',
+    orientAlphaView: 'overlay',
+    orientAutoPoll: true,
+    orientFollowLatest: true,
+    orientLoading: false,
+    orientError: '',
 
     // ===== Synth Lab State (Stage 2 Patches + Stage 1 Full-Page Dataset) =====
     synthDataset: 'stage1',
@@ -5103,6 +5533,9 @@ function inkSepApp() {
       if (this.activeTab === 'line-cutouts') {
         await this.loadCutoutSources(true);
       }
+      if (this.activeTab === 'orient-train') {
+        await this.refreshOrientRuns(false);
+      }
 
       this.pollTimer = setInterval(() => {
         if (this.autoPoll && this.activeTab === 'train') {
@@ -5110,6 +5543,9 @@ function inkSepApp() {
         }
         if (this.orliFtAutoPoll && this.activeTab === 'orli-train') {
           this.refreshOrliFtRuns(true);
+        }
+        if (this.orientAutoPoll && this.activeTab === 'orient-train') {
+          this.refreshOrientRuns(true);
         }
       }, 4000);
     },
@@ -5128,6 +5564,9 @@ function inkSepApp() {
       }
       if (tab === 'line-cutouts') {
         if (!this.cutSourcesLoaded) await this.loadCutoutSources(true);
+      }
+      if (tab === 'orient-train') {
+        await this.refreshOrientRuns(false);
       }
       if (tab === 'orli') {
         this.ensurePipelineDefaults();
@@ -6506,10 +6945,233 @@ function inkSepApp() {
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     },
 
+    // ===== Orient Heb Training Monitor Methods =====
+    get orientLatestVal() {
+      const vals = this.orientDetail?.val_metrics || [];
+      return vals.length ? vals[vals.length - 1] : (this.orientDetail?.status?.latest_val || null);
+    },
+    get orientActiveProbe() {
+      const probes = this.orientCurrentSnap?.probes || [];
+      if (!probes.length) return null;
+      return probes.find(p => p.id === this.orientProbeId) || probes[0];
+    },
+    get orientCharCells() {
+      const p = this.orientActiveProbe;
+      const vocab = this.orientCurrentSnap?.char_vocab || '';
+      const cp = p?.char_probe;
+      if (!cp || !vocab) return [];
+      const thr = Number(this.orientCharThresh) || 0.45;
+      let probs = cp.top_crop_upright_probs || [];
+      let gt = cp.top_crop_upright_gt;
+      if (this.orientCharMode === 'page_upright') {
+        probs = cp.page_upright_probs || [];
+        gt = cp.page_upright_gt;
+      } else if (this.orientCharMode === 'page_raw') {
+        probs = cp.page_raw_probs || [];
+        // On rotated raw inputs (gt_cw_deg !== 0), upright char GT is all 0 (reject rotated strokes!)
+        if (p.gt_cw_deg !== 0) {
+          gt = Array.from({ length: vocab.length }, () => 0);
+        } else {
+          gt = cp.page_upright_gt;
+        }
+      }
+      const cells = [];
+      for (let i = 0; i < vocab.length; i++) {
+        const ch = vocab[i];
+        const prob = Number(probs[i] || 0);
+        const pred = prob >= thr;
+        let bg = '#f8fafc', border = '#cbd5e1', fg = '#64748b', tag = 'TN', status = 'TN';
+        if (gt == null) {
+          if (pred) {
+            bg = '#e0f2fe'; border = '#0284c7'; fg = '#0c4a6e'; tag = 'ON'; status = 'Predicted present';
+          } else {
+            bg = '#f8fafc'; border = '#e2e8f0'; fg = '#94a3b8'; tag = '—'; status = 'Below threshold';
+          }
+        } else {
+          const isPos = Number(gt[i] || 0) > 0;
+          if (pred && isPos) {
+            bg = '#dcfce7'; border = '#16a34a'; fg = '#14532d'; tag = 'TP'; status = 'True Positive';
+          } else if (pred && !isPos) {
+            bg = '#fee2e2'; border = '#dc2626'; fg = '#7f1d1d'; tag = 'FP'; status = 'False Positive';
+          } else if (!pred && isPos) {
+            bg = '#fef3c7'; border = '#d97706'; fg = '#78350f'; tag = 'FN'; status = 'False Negative';
+          } else {
+            bg = '#f8fafc'; border = '#e2e8f0'; fg = '#94a3b8'; tag = 'TN'; status = 'True Negative';
+          }
+        }
+        cells.push({ idx: i, ch, prob, bg, border, fg, tag, status });
+      }
+      return cells;
+    },
+    get orientCharStats() {
+      const cells = this.orientCharCells;
+      let tp = 0, fp = 0, fn = 0, tn = 0, fired = 0;
+      let hasGt = false;
+      for (const c of cells) {
+        if (c.tag === 'TP') { tp++; hasGt = true; }
+        else if (c.tag === 'FP') { fp++; hasGt = true; }
+        else if (c.tag === 'FN') { fn++; hasGt = true; }
+        else if (c.tag === 'TN') { tn++; hasGt = true; }
+        else if (c.tag === 'ON') { fired++; }
+      }
+      const prec = (tp + fp) > 0 ? tp / (tp + fp) : 0;
+      const rec = (tp + fn) > 0 ? tp / (tp + fn) : 0;
+      const f1 = (2 * tp + fp + fn) > 0 ? (2 * tp) / (2 * tp + fp + fn) : 0;
+      return { tp, fp, fn, tn, fired, hasGt, prec, rec, f1 };
+    },
+    orientFileUrl(relPath) {
+      if (!relPath || !this.orientRunId) return '';
+      return '/api/orient_runs/' + encodeURIComponent(this.orientRunId) + '/files/' + relPath + '?t=' + (this.orientSnapStep || 0);
+    },
+    openOrientInspector(relPath) {
+      const p = this.orientActiveProbe;
+      if (!p || !window.openImageInspectorList) return;
+      const items = [
+        { src: this.orientFileUrl(p.files.alpha_overlay), title: `${p.name} · Aux α_ink Overlay + Ink BBox` },
+        { src: this.orientFileUrl(p.files.alpha_err), title: `${p.name} · Aux α_ink TP/FP/FN Error Map` },
+        { src: this.orientFileUrl(p.files.margins), title: `${p.name} · 1D Quantile Margin & Axis Profiles` },
+        { src: this.orientFileUrl(p.files.crops_overlay), title: `${p.name} · K=12 Crop Boxes + MIL Weights` },
+        { src: this.orientFileUrl(p.files.crops_strip), title: `${p.name} · K=12 ΔI_RGB Crops Contact Sheet` },
+      ];
+      const targetUrl = this.orientFileUrl(relPath);
+      const idx = Math.max(0, items.findIndex(it => it.src === targetUrl));
+      window.openImageInspectorList(items, idx);
+    },
+    async refreshOrientRuns(silent = false) {
+      if (!silent) this.orientLoading = true;
+      this.orientError = '';
+      try {
+        const res = await fetch('/api/orient_runs');
+        if (!res.ok) throw new Error('Failed to load Orient Heb runs');
+        const data = await res.json();
+        this.orientRuns = data.runs || [];
+        if (!this.orientRunId || !this.orientRuns.some(r => r.run_id === this.orientRunId)) {
+          this.orientRunId = this.orientRuns[0]?.run_id || '';
+        }
+        if (this.orientRunId) {
+          await this.loadOrientDetail(silent);
+        } else {
+          this.orientDetail = null;
+          this.orientSnapSteps = [];
+          this.orientCurrentSnap = null;
+        }
+      } catch (err) {
+        if (!silent) this.orientError = err.message || String(err);
+      } finally {
+        if (!silent) this.orientLoading = false;
+      }
+    },
+    async onSelectOrientRun() {
+      this.orientFollowLatest = true;
+      this.orientCurrentSnap = null;
+      this.orientSnapStep = null;
+      await this.loadOrientDetail(false);
+    },
+    async loadOrientDetail(silent = false) {
+      if (!this.orientRunId) return;
+      try {
+        const res = await fetch('/api/orient_runs/' + encodeURIComponent(this.orientRunId));
+        if (!res.ok) throw new Error('Failed to load run detail');
+        const detail = await res.json();
+        this.orientDetail = detail;
+        this.orientSnapSteps = detail.snapshot_steps || [];
+        if (this.orientSnapSteps.length) {
+          const latestStep = this.orientSnapSteps[this.orientSnapSteps.length - 1];
+          if (this.orientFollowLatest || this.orientSnapStep == null || !this.orientSnapSteps.includes(this.orientSnapStep)) {
+            if (this.orientSnapStep !== latestStep || !this.orientCurrentSnap) {
+              await this.loadOrientSnapshot(latestStep, true);
+            }
+          }
+        }
+      } catch (err) {
+        if (!silent) this.orientError = err.message || String(err);
+      }
+    },
+    async selectOrientSnapByIndex(idx) {
+      const st = this.orientSnapSteps[idx];
+      if (st != null) {
+        this.orientFollowLatest = (idx === this.orientSnapSteps.length - 1);
+        await this.loadOrientSnapshot(st, false);
+      }
+    },
+    async loadOrientSnapshot(step, fromAuto = false) {
+      if (!this.orientRunId || step == null) return;
+      if (!fromAuto) this.orientFollowLatest = (step === this.orientSnapSteps[this.orientSnapSteps.length - 1]);
+      try {
+        const res = await fetch('/api/orient_runs/' + encodeURIComponent(this.orientRunId) + '/snapshot/' + step);
+        if (!res.ok) return;
+        const snap = await res.json();
+        this.orientSnapStep = step;
+        this.orientCurrentSnap = snap;
+        if (snap?.probes?.length && !snap.probes.some(p => p.id === this.orientProbeId)) {
+          this.orientProbeId = snap.probes[0].id;
+        }
+      } catch {}
+    },
+    _renderOrientLineChart(series, opts) {
+      const W = 520, H = 188, padL = 38, padR = 14, padT = 12, padB = 26;
+      const plotW = W - padL - padR, plotH = H - padT - padB;
+      const allPts = series.flatMap(s => s.pts || []);
+      if (!allPts.length) {
+        return `<div style="height:${H}px;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:12px">Waiting for metrics…</div>`;
+      }
+      const xMin = Math.min(...allPts.map(p => p[0]));
+      const xMax = Math.max(xMin + 1, ...allPts.map(p => p[0]));
+      const yMin = opts.yMin != null ? opts.yMin : 0;
+      const yMax = opts.yMax != null ? opts.yMax : Math.max(0.1, ...allPts.map(p => p[1]) ) * 1.08;
+      const sx = x => padL + ((x - xMin) / (xMax - xMin)) * plotW;
+      const sy = y => padT + plotH - ((Math.max(yMin, Math.min(yMax, y)) - yMin) / Math.max(1e-6, yMax - yMin)) * plotH;
+
+      let grid = '';
+      for (let i = 0; i <= 4; i++) {
+        const frac = i / 4;
+        const yv = yMin + (yMax - yMin) * frac;
+        const py = sy(yv).toFixed(1);
+        const lbl = opts.pct ? Math.round(yv * 100) + '%' : yv.toFixed(2);
+        grid += `<line x1="${padL}" y1="${py}" x2="${W - padR}" y2="${py}" stroke="#e2e8f0" stroke-width="1"/>`;
+        grid += `<text x="${padL - 5}" y="${Number(py) + 3.5}" text-anchor="end" font-size="9.5" fill="#64748b">${lbl}</text>`;
+      }
+      grid += `<text x="${padL}" y="${H - 6}" font-size="9.5" fill="#64748b">step ${xMin}</text>`;
+      grid += `<text x="${W - padR}" y="${H - 6}" text-anchor="end" font-size="9.5" fill="#64748b">step ${xMax}</text>`;
+
+      let paths = '';
+      for (const s of series) {
+        const pts = s.pts || [];
+        if (!pts.length) continue;
+        const d = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${sx(p[0]).toFixed(1)},${sy(p[1]).toFixed(1)}`).join(' ');
+        const dash = s.dash ? `stroke-dasharray="${s.dash}"` : '';
+        paths += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="${s.width || 2.1}" ${dash}/>`;
+        const last = pts[pts.length - 1];
+        paths += `<circle cx="${sx(last[0]).toFixed(1)}" cy="${sy(last[1]).toFixed(1)}" r="3.2" fill="${s.color}"/>`;
+      }
+      return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block">${grid}${paths}</svg>`;
+    },
+    renderOrientAccChartSvg() {
+      const vals = this.orientDetail?.val_metrics || [];
+      return this._renderOrientLineChart([
+        { color: '#0f766e', width: 2.5, pts: vals.filter(v => v.fused_acc != null).map(v => [v.step, v.fused_acc]) },
+        { color: '#0284c7', width: 1.9, pts: vals.filter(v => v.glance_acc != null).map(v => [v.step, v.glance_acc]) },
+        { color: '#ea580c', width: 1.9, pts: vals.filter(v => v.detail_acc != null).map(v => [v.step, v.detail_acc]) },
+        { color: '#7c3aed', width: 1.8, dash: '5 3', pts: vals.filter(v => v.alpha_iou != null).map(v => [v.step, v.alpha_iou]) },
+      ], { yMin: 0, yMax: 1.0, pct: true });
+    },
+    renderOrientLossChartSvg() {
+      const tr = this.orientDetail?.train_metrics || [];
+      return this._renderOrientLineChart([
+        { color: '#0f766e', width: 2.2, pts: tr.filter(m => m.ce_fused != null).map(m => [m.step, m.ce_fused]) },
+        { color: '#0284c7', width: 1.7, pts: tr.filter(m => m.ce_glance != null).map(m => [m.step, m.ce_glance]) },
+        { color: '#ea580c', width: 1.7, pts: tr.filter(m => m.ce_detail != null).map(m => [m.step, m.ce_detail]) },
+        { color: '#7c3aed', width: 1.7, dash: '4 3', pts: tr.filter(m => m.mask_loss != null).map(m => [m.step, m.mask_loss]) },
+      ], { yMin: 0, pct: false });
+    },
+
     // ===== Architecture Explorer Methods =====
     async switchArchModel(modelKey) {
       this.archModelKey = modelKey;
-      if (modelKey === 'orli') {
+      if (modelKey === 'orient_heb') {
+        await this.loadArch(768, 768, 'orient_heb');
+        this.selectedArchNodeId = 'oh_fusion';
+      } else if (modelKey === 'orli') {
         await this.loadArch(1920, 1440, 'orli');
         this.selectedArchNodeId = 'orli_decoder';
       } else if (modelKey === 'stage1') {
@@ -6540,6 +7202,7 @@ function inkSepApp() {
     },
 
     _activeArchLayout() {
+      if (this.archModelKey === 'orient_heb') return ARCH_LAYOUT_ORIENT_HEB;
       if (this.archModelKey === 'orli') return ARCH_LAYOUT_ORLI;
       if (this.archModelKey === 'stage1') return ARCH_LAYOUT_STAGE1;
       if (this.archModelKey === 'pipeline') return ARCH_LAYOUT_PIPELINE;
@@ -6608,6 +7271,36 @@ function inkSepApp() {
             x2 = b.x + b.w; y2 = by;
             const rx = Math.min(812, Math.max(x1, x2) + 22);
             pathD = `M${x1},${y1} C${rx},${y1} ${rx},${y2} ${x2},${y2}`;
+          } else if (this.archModelKey === 'orient_heb' && e.from === 'oh_input' && e.to === 'oh_crop_sampler') {
+            // Route native full-res RGB down far-left gutter (x=6) around Glance blocks into Crop Sampler
+            x1 = a.x; y1 = ay;
+            x2 = b.x; y2 = b.y + 72;
+            pathD = `M${x1},${y1} L6,${y1} L6,506 L252,506 L252,${y2} L${x2},${y2}`;
+          } else if (this.archModelKey === 'orient_heb' && e.from === 'oh_alpha_head' && e.to === 'oh_margin_proj') {
+            // Route α_ink up the left-mid gutter (x=250) to Stream 1 Margin Projections
+            x1 = a.x + a.w; y1 = a.y + 22;
+            x2 = b.x; y2 = ay - 300;
+            pathD = `M${x1},${y1} L250,${y1} L250,${by} L${x2},${by}`;
+          } else if (this.archModelKey === 'orient_heb' && e.from === 'oh_alpha_head' && e.to === 'oh_roi_grid') {
+            // Route α_ink up the left-mid gutter (x=260) to Stream 1 Ink-BBox RoI Grid
+            x1 = a.x + a.w; y1 = a.y + 42;
+            x2 = b.x; y2 = b.y + 66;
+            pathD = `M${x1},${y1} L260,${y1} L260,${y2} L${x2},${y2}`;
+          } else if (this.archModelKey === 'orient_heb' && e.from === 'oh_glance_enc' && e.to === 'oh_roi_grid') {
+            x1 = a.x + a.w; y1 = a.y + 26;
+            x2 = b.x; y2 = b.y + 30;
+            const mx = 266;
+            pathD = `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`;
+          } else if (this.archModelKey === 'orient_heb' && e.from === 'oh_alpha_head' && e.to === 'oh_crop_sampler') {
+            x1 = a.x + a.w; y1 = a.y + 68;
+            x2 = b.x; y2 = b.y + 30;
+            const mx = (x1 + x2) / 2;
+            pathD = `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`;
+          } else if (this.archModelKey === 'orient_heb' && e.from === 'oh_mil_pool' && e.to === 'oh_fusion') {
+            // Route Detail MIL vector up the mid-right gutter (x=546) into Dual-Stream Fusion
+            x1 = a.x + a.w; y1 = ay;
+            x2 = b.x; y2 = b.y + 72;
+            pathD = `M${x1},${y1} L546,${y1} L546,${y2} L${x2},${y2}`;
           } else if (this.archModelKey === 'orli' && e.from === 'orli_input' && e.to === 'orli_cutout_stem') {
             // Route RGB skip down the far-left margin (x=5) so it never crosses ConvNeXtV2 boxes
             x1 = a.x; y1 = ay;
@@ -6709,7 +7402,7 @@ function inkSepApp() {
         `<marker id="arr-${c}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#${c}"/></marker>`
       ).join('');
 
-      const svgH = this.archModelKey === 'orli' ? 784 : 610;
+      const svgH = this.archModelKey === 'orli' ? 784 : (this.archModelKey === 'orient_heb' ? 700 : 610);
       let bgZone = '';
       if (this.archModelKey === 'orli') {
         bgZone = `<g>
@@ -6720,6 +7413,15 @@ function inkSepApp() {
           <path d="M 8,496 L 544,496 L 544,646 L 798,646 L 798,762 L 266,762 L 266,634 L 8,634 Z"
                 fill="#fff7ed" fill-opacity="0.62" stroke="#ea580c" stroke-width="1.5" stroke-dasharray="6 4"/>
           <text x="18" y="514" fill="#c2410c" font-size="10.5" font-weight="800" letter-spacing="0.05em">+ ADDED CUTOUT HEAD (rlum_ms 12→48 CH) · REPLACES INKSEP (+658K PARAMS · +0.44%)</text>
+        </g>`;
+      } else if (this.archModelKey === 'orient_heb') {
+        bgZone = `<g>
+          <rect x="270" y="14" width="264" height="266" rx="10"
+                fill="#f0fdfa" fill-opacity="0.72" stroke="#0f766e" stroke-width="1.5" stroke-dasharray="6 4"/>
+          <text x="280" y="30" fill="#115e59" font-size="10" font-weight="800" letter-spacing="0.04em">STREAM 1 · GLANCE (AXIS &amp; RTL LAYOUT)</text>
+          <rect x="270" y="314" width="264" height="368" rx="10"
+                fill="#fff7ed" fill-opacity="0.72" stroke="#ea580c" stroke-width="1.5" stroke-dasharray="6 4"/>
+          <text x="280" y="331" fill="#c2410c" font-size="10" font-weight="800" letter-spacing="0.04em">STREAM 2 · DETAIL (SCRIPT &amp; PUNCTUATION)</text>
         </g>`;
       }
 

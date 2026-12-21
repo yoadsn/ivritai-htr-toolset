@@ -648,6 +648,7 @@ def render_page_3d(
     bg_depth: str = "auto",
     framing: str = "full_page",
     polylines_px: list[dict[str, Any]] | None = None,
+    char_pts_px: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Render a flat page into a 3D scene and project all targets through a single 3D camera.
 
@@ -1062,4 +1063,28 @@ def render_page_3d(
     }
     if projected_polylines is not None:
         out_dict["polylines_px"] = projected_polylines
+    if char_pts_px is not None:
+        cpts = np.asarray(char_pts_px, dtype=np.float32).reshape(-1, 2)
+        if cpts.shape[0] > 0:
+            denom_x = float(max(W_p - 1, 1))
+            denom_y = float(max(H_p - 1, 1))
+            s_c = np.clip(cpts[:, 0] / denom_x, 0.0, 1.0).astype(np.float32)
+            t_c = np.clip(cpts[:, 1] / denom_y, 0.0, 1.0).astype(np.float32)
+            px_w, py_w, pz_raw, _ = _eval_surface_raw(s_c, t_c, spec)
+            pts_w = np.stack([px_w, py_w, (pz_raw - z_floor).astype(np.float32)], axis=-1)
+            scr, z_cam = _project_points(pts_w, cam_pos, R_cam, fx, fy, cx, cy)
+            ix = np.round(scr[:, 0]).astype(np.int32)
+            iy = np.round(scr[:, 1]).astype(np.int32)
+            in_b = (ix >= 0) & (ix < out_w) & (iy >= 0) & (iy < out_h) & (z_cam > 0.05)
+            vis = np.zeros(cpts.shape[0], dtype=bool)
+            if np.any(in_b):
+                ib_idx = np.nonzero(in_b)[0]
+                is_front = front_buf[iy[ib_idx], ix[ib_idx]] == 1
+                not_occl = z_cam[ib_idx] <= (z_buf[iy[ib_idx], ix[ib_idx]] + 0.08)
+                vis[ib_idx] = is_front & not_occl
+            out_dict["char_pts_px"] = scr.astype(np.float32)
+            out_dict["char_pts_vis"] = vis
+        else:
+            out_dict["char_pts_px"] = np.zeros((0, 2), dtype=np.float32)
+            out_dict["char_pts_vis"] = np.zeros((0,), dtype=bool)
     return out_dict
