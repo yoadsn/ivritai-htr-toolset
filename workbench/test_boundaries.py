@@ -85,7 +85,10 @@ class TestRepoBoundaries(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             dest = Path(directory) / "document_synth"
             dest.mkdir()
-            for name in ("__init__.py", "synth.py", "layouts.py", "page3d.py", "math_render.py", "hebrew_words.txt", "english_words.txt"):
+            for name in (
+                "__init__.py", "synth.py", "layouts.py", "page3d.py", "math_render.py",
+                "crossouts.py", "overcrops.py", "hebrew_words.txt", "english_words.txt",
+            ):
                 shutil.copyfile(ROOT / "document_synth" / name, dest / name)
             result = subprocess.run(
                 [sys.executable, "-c",

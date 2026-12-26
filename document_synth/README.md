@@ -29,3 +29,44 @@ binary sample data, not code, even though the five selected files are small.
 
 The generator never imports InkSep or ORLI. Its public contract is tested by
 `ink_sep.test_synth` and the ORLI training tests.
+
+## Review Hebrew HTR artifacts
+
+Open **Synth Lab → Hebrew HTR · Artifacts** in `python -m workbench.viewer`.
+Choose a correction and pen mark, inspect its line crop and full page, and
+leave a note when something should change. The reviewed images, transcripts, seed, and notes are
+kept together under `data/htr_feedback/`.
+
+Use `SynthConfig(domain="hebrew_hand", crossouts="mixed")` with
+`generate_full_page` to generate these corrections outside the lab. The
+result supplies verified `htr_lines` and a reading-order `transcript`
+(`None` if any rendered row could not be verified). A fully crossed-out
+row has a `text` target of `""` and is omitted from the page transcript.
+The original ink, including deletions, remains in the raster and ink masks.
+`crossout_rate` controls how often a body line is eligible for editing.
+
+For line datasets, opt in with `python -m document_synth.htr_lines
+--crossouts mixed ...` (or `CROSSOUTS=mixed` for the sharded GCP job). Review
+the visual mix before deciding how frequently it should appear in training.
+Use a fresh output prefix for a sharded run with different crossout settings.
+
+Choose **Line overcrop** in the same Lab to inspect clipped line images with
+their complete Hebrew transcript. The training exporters select approximately
+5% of lines for overcropping by default; validation stays unchanged. The
+generator reduces or skips a crop when its ink checks fail. Vertical trims
+keep at least 72% of line ink, limit the top inset to 30% of ink height, and
+check that each glyph still has ink. Side trims keep at least 65% of each
+glyph's sampled ink and are separate from vertical trims. The page raster
+and full transcript aren't clipped.
+
+Use `--overcrop-rate 0` to disable this, or set a different rate for training
+(`OVERCROP_RATE` in the GCP job). Crop measurements appear under `overcrop` in
+the line manifest and observed counts are in the stats. Use a fresh GCS output
+prefix when changing generation settings.
+
+**Hebrew letters + digits** previews uncommon mixed tokens, including section
+numbers, units and IDs (for example `2א`, `5מ׳`, `472-א` and `56ר2`). The
+Hebrew training exporters select about 0.3% of lines for this, using only
+glyphs supported by the handwriting face. The `mixed_token` record keeps the
+logical token and its kind; the raster keeps each digit run in left-to-right
+order. Held-out lines do not receive these tokens.

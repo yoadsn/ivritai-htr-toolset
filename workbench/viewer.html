@@ -112,6 +112,17 @@
   @media (max-width: 780px) {
     .layout { grid-template-columns: 1fr; }
   }
+  .htr-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 496px) minmax(0, 1fr);
+    gap: 12px;
+    align-items: start;
+  }
+  @media (max-width: 960px) {
+    .htr-layout { grid-template-columns: 1fr; }
+  }
+  .htr-review .field { grid-template-columns: minmax(0, 1fr); }
+  .htr-review textarea { resize: vertical; }
   .card {
     background: var(--panel);
     border: 1px solid var(--line);
@@ -2235,9 +2246,157 @@
       <div class="seg" role="tablist">
         <button type="button" :class="{active: synthDataset==='stage1'}" @click="switchSynthDataset('stage1')">Stage 1 · Full-Page Ink-Region &amp; Decoy Media</button>
         <button type="button" :class="{active: synthDataset==='stage2'}" @click="switchSynthDataset('stage2')">Stage 2 · Local Ink Separation Patches</button>
+        <button type="button" :class="{active: synthDataset==='htr'}" @click="switchSynthDataset('htr')">Hebrew HTR · Artifacts</button>
       </div>
     </div>
-    <span style="font-size:12px;color:var(--muted)" x-text="synthDataset==='stage1' ? 'Inspect whole-page primary ink regions, 2-page spreads, edge thumbs & secondary decoy-text sheets' : 'Inspect local 384×384 ink separation patches, GT alpha/skeleton & mark feedback boxes'"></span>
+    <span style="font-size:12px;color:var(--muted)" x-text="synthDataset==='htr' ? 'Review Hebrew handwriting artifacts against their exact transcripts' : (synthDataset==='stage1' ? 'Inspect whole-page primary ink regions, 2-page spreads, edge thumbs & secondary decoy-text sheets' : 'Inspect local 384×384 ink separation patches, GT alpha/skeleton & mark feedback boxes')"></span>
+  </div>
+
+  <div class="htr-layout" x-show="synthDataset==='htr'">
+    <aside class="left-col">
+      <div class="card">
+         <div class="section-title">Hebrew handwriting artifacts</div>
+        <div class="field">
+          <label for="htr-case">Artifact</label>
+          <select id="htr-case" x-model="htrCfg.case" :disabled="htrBusy || htrSaving" @change="loadHtrArtifact()">
+            <option value="mixed">Crossouts · mixed</option>
+            <option value="word">One deleted word</option>
+            <option value="phrase">Several deleted words</option>
+            <option value="false_start">False start · tiny gap</option>
+            <option value="replacement">Replacement above</option>
+            <option value="full_line">Entire line deleted</option>
+            <option value="overcrop">Line overcrop</option>
+            <option value="mixed_token">Hebrew letters + digits</option>
+          </select>
+        </div>
+        <div class="field" x-show="!['overcrop', 'mixed_token'].includes(htrCfg.case)">
+          <label for="htr-style">Pen mark</label>
+          <select id="htr-style" x-model="htrCfg.style" :disabled="htrBusy || htrSaving" @change="loadHtrArtifact()">
+            <option value="auto">Mixed</option>
+            <option value="single">Single stroke</option>
+            <option value="retraced">Retraced strokes</option>
+            <option value="wave">Wavy stroke</option>
+            <option value="scribble">Dense scribble</option>
+            <option value="wavy_scribble">Wavy scribble · up/down</option>
+          </select>
+        </div>
+        <div class="field" x-show="htrCfg.case === 'overcrop'">
+          <label for="htr-crop-mode">Crop direction</label>
+          <select id="htr-crop-mode" x-model="htrCfg.crop_mode" :disabled="htrBusy || htrSaving" @change="loadHtrArtifact()">
+            <option value="mixed">Mixed</option>
+            <option value="top">Top edge</option>
+            <option value="bottom">Bottom edge</option>
+            <option value="vertical">Top and bottom</option>
+            <option value="left">Left edge</option>
+            <option value="right">Right edge</option>
+          </select>
+        </div>
+        <div class="seed-row">
+          <label for="htr-seed">Seed</label>
+          <input id="htr-seed" type="number" min="0" max="2147483647" x-model.number="htrCfg.seed"
+                 :disabled="htrBusy || htrSaving" @change="loadHtrArtifact()">
+          <button type="button" class="btn primary" :disabled="htrBusy || htrSaving"
+                  @click="htrCfg.seed = Math.floor(Math.random() * 2147483647); loadHtrArtifact()">Next sample</button>
+        </div>
+        <template x-if="htrBusy"><p role="status">Generating page and line crops…</p></template>
+        <template x-if="htrError !== ''"><p role="alert" x-text="htrError"></p></template>
+      </div>
+      <template x-if="htrSample && htrLine">
+        <div class="card htr-review">
+          <div class="section-title">Review this sample</div>
+          <form @submit.prevent="saveHtrReview()">
+            <div class="field">
+              <label for="htr-scope">Review scope</label>
+              <select id="htr-scope" x-model="htrScope">
+                <option value="line">Selected line</option>
+                <option value="page">Full page</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="htr-note">What should change?</label>
+              <textarea id="htr-note" x-model="htrNote" maxlength="4000" rows="9"
+                        placeholder="Stroke shape, pressure, spacing, placement, or transcript…"></textarea>
+            </div>
+            <button type="submit" class="btn primary" :disabled="htrBusy || htrSaving || !htrNote.trim()">Save feedback</button>
+            <p role="status" x-text="htrMessage"></p>
+          </form>
+        </div>
+      </template>
+    </aside>
+    <div style="min-width:0">
+      <template x-if="htrSample && htrLine">
+        <div>
+          <div class="card">
+            <div class="section-title">Line crop</div>
+            <div class="field">
+              <label for="htr-line">Selected line</label>
+              <select id="htr-line" x-model.number="htrLineIndex" :disabled="htrSaving || htrBusy" @change="htrMessage = ''">
+                <template x-for="(line, index) in htrSample.lines" :key="line.number">
+                  <option :value="index" x-text="htrLineLabel(line)"></option>
+                </template>
+              </select>
+            </div>
+            <img :src="htrLine.image" alt="Synthetic Hebrew line crop"
+                 style="display:block;max-width:100%;height:auto;cursor:zoom-in" @click="inspectHtrImages(1)">
+            <p><strong>Expected line transcript</strong></p>
+            <template x-if="htrLine.text !== ''">
+              <div dir="rtl" lang="he" style="font-size:1.25em" x-text="htrLine.text"></div>
+            </template>
+            <template x-if="htrLine.text === ''"><code>""</code></template>
+            <template x-if="htrLine.mixed_token">
+              <p style="font-size:12px;color:var(--muted)">
+                <span x-text="labelize(htrLine.mixed_token.kind)"></span>:
+                <bdi lang="he" dir="rtl" x-text="htrLine.mixed_token.token"></bdi>
+              </p>
+            </template>
+            <template x-if="htrLine.artifact">
+              <p style="font-size:12px;color:var(--muted)">
+                Deleted ink: <bdi lang="he" x-text="htrLine.artifact.deleted"></bdi>
+                <template x-if="htrLine.artifact.replacement !== ''">
+                  <span> · Read above: <bdi lang="he" x-text="htrLine.artifact.replacement"></bdi></span>
+                </template>
+              </p>
+            </template>
+            <template x-if="htrLine.overcrop">
+              <details style="margin-top:12px;font-size:12px">
+                <summary>Crop measurements</summary>
+                <p x-text="htrCropMeasurements(htrLine.overcrop)"></p>
+              </details>
+            </template>
+          </div>
+          <div class="card">
+            <div class="section-title">Full page</div>
+            <p style="font-size:12px;color:var(--muted)" x-text="'Seed ' + htrSample.config.seed + (htrSample.config.render_seed === htrSample.config.seed ? '' : ' · rendered seed ' + htrSample.config.render_seed) + ' · ' + htrSample.resolved.pen + ' · ' + htrSample.resolved.ruling"></p>
+            <label style="display:block;margin-bottom:8px"><input type="checkbox" x-model="htrShowOutline"> Locate selected line</label>
+            <div style="position:relative;width:min(100%, 520px);cursor:zoom-in" @click="inspectHtrImages(0)">
+              <img :src="htrSample.page_image" alt="Full synthetic handwritten Hebrew page" style="display:block;width:100%">
+              <template x-if="htrShowOutline">
+                <svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true"
+                     style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none">
+                  <polygon :points="htrLine.polygon" fill="none" stroke="#dd5900" stroke-width="2" vector-effect="non-scaling-stroke" />
+                </svg>
+              </template>
+            </div>
+            <details style="margin-top:12px">
+              <summary>Expected page transcript</summary>
+              <div dir="rtl" lang="he" style="white-space:pre-wrap;font-size:1.15em" x-text="htrSample.transcript"></div>
+              <template x-if="htrSample.transcript === ''"><code>""</code></template>
+            </details>
+          </div>
+        </div>
+      </template>
+      <div class="card">
+        <div class="section-title">Saved feedback</div>
+        <template x-if="!htrReviews.length"><p>No reviews yet.</p></template>
+        <template x-for="review in htrReviews" :key="review.id">
+          <div style="padding:8px 0">
+            <strong x-text="labelize(review.scope) + ' note · seed ' + review.config.seed"></strong>
+            <button type="button" class="btn" @click="inspectHtrImages(review.scope === 'line' ? 1 : 0, review)">View snapshot</button>
+            <div style="white-space:pre-wrap" x-text="review.note"></div>
+          </div>
+        </template>
+      </div>
+    </div>
   </div>
 
   <!-- STAGE 1 FULL-PAGE SYNTH INSPECTOR -->
@@ -5015,6 +5174,18 @@ function inkSepApp() {
 
     // ===== Synth Lab State (Stage 2 Patches + Stage 1 Full-Page Dataset) =====
     synthDataset: 'stage1',
+    htrCfg: { seed: 44, case: ['overcrop', 'mixed_token'].find(mode => new URLSearchParams(location.search).get('htr') === mode) || 'mixed',
+      style: 'auto', crop_mode: 'mixed' },
+    htrSample: null,
+    htrLineIndex: 0,
+    htrShowOutline: false,
+    htrBusy: false,
+    htrError: '',
+    htrScope: 'line',
+    htrNote: '',
+    htrSaving: false,
+    htrMessage: '',
+    htrReviews: [],
     s1ActivePreset: 's1_decoy_2d',
     s1Cfg: {
       seed: 7201, bucket: '640x480', composition: 'page_on_surround', domain: 'hebrew_hand',
@@ -5608,6 +5779,10 @@ function inkSepApp() {
     async init() {
       const hash = (window.location.hash || '').replace('#', '');
       if (['train', 'arch', 'synth', 'orli', 'orli-train', 'donated-align', 'line-cutouts'].includes(hash)) this.activeTab = hash;
+      if (hash === 'synth-htr') {
+        this.activeTab = 'synth';
+        this.synthDataset = 'htr';
+      }
 
       try {
         const res = await fetch('/api/options');
@@ -5956,6 +6131,8 @@ function inkSepApp() {
       await this.$nextTick();
       if (this.synthDataset === 'stage1') {
         await this.loadStage1Sample();
+      } else if (this.synthDataset === 'htr') {
+        await Promise.all([this.loadHtrArtifact(), this.loadHtrReviews()]);
       } else {
         await Promise.all([this.loadLive(), this.refreshFeedback()]);
       }
@@ -5963,10 +6140,99 @@ function inkSepApp() {
 
     async switchSynthDataset(ds) {
       this.synthDataset = ds;
+      window.location.hash = ds === 'htr' ? 'synth-htr' : 'synth';
       if (ds === 'stage1' && !this.s1Sample) {
         await this.loadStage1Sample();
       } else if (ds === 'stage2' && !this.sample) {
         await Promise.all([this.loadLive(), this.refreshFeedback()]);
+      } else if (ds === 'htr' && !this.htrSample && !this.htrBusy) {
+        await Promise.all([this.loadHtrArtifact(), this.loadHtrReviews()]);
+      }
+    },
+
+    get htrLine() {
+      return this.htrSample?.lines[this.htrLineIndex];
+    },
+
+    htrLineLabel(line) {
+      const prefix = 'Line ' + line.number + ' · ';
+      if (line.overcrop) return prefix + labelize(line.overcrop.mode) + ' overcrop';
+      if (line.mixed_token) return prefix + labelize(line.mixed_token.kind);
+      return prefix + labelize(line.artifact.case) + ' · ' + labelize(line.artifact.style);
+    },
+
+    htrCropMeasurements(overcrop) {
+      const percent = fraction => Math.round(fraction * 100) + '%';
+      const edges = ['Left', 'Top', 'Right', 'Bottom'];
+      const trims = overcrop.inset_fraction.flatMap((fraction, i) =>
+        fraction > 0 ? [edges[i] + ': ' + percent(fraction)] : []);
+      return [...trims, 'Line ink kept: ' + percent(overcrop.retained_ink_fraction),
+        'Weakest glyph: ' + percent(overcrop.min_glyph_ink_fraction),
+        'Ink bounds: ' + overcrop.ink_width_px + ' × ' + overcrop.ink_height_px + ' px',
+        'Stroke width: ' + overcrop.stroke_width_px.toFixed(1) + ' px',
+        'Word lengths: ' + overcrop.word_lengths.join(', '),
+        'Lameds: ' + overcrop.lamed_count, 'Potential descenders: ' + overcrop.potential_descender_count].join(' · ');
+    },
+
+    async loadHtrArtifact() {
+      this.htrBusy = true;
+      this.htrError = '';
+      this.htrMessage = '';
+      try {
+        const res = await fetch('/api/htr_artifact_preview?' + new URLSearchParams(this.htrCfg));
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Could not generate a sample.');
+        this.htrLineIndex = 0;
+        this.htrSample = data;
+        this.htrNote = '';
+      } catch (err) {
+        this.htrError = err.message;
+      } finally {
+        this.htrBusy = false;
+      }
+    },
+
+    async loadHtrReviews() {
+      try {
+        const res = await fetch('/api/htr_feedback');
+        if (!res.ok) throw new Error('Could not load saved feedback.');
+        this.htrReviews = (await res.json()).items;
+      } catch (err) {
+        this.htrError = err.message;
+      }
+    },
+
+    inspectHtrImages(index, review = null) {
+      window.openImageInspectorList?.([
+        { src: review?.files.page || this.htrSample.page_image, title: 'Full page' },
+        { src: review?.files.line || this.htrLine.image, title: 'Line crop', subtitle: review?.note || '' },
+      ], index);
+    },
+
+    async saveHtrReview() {
+      const sample = this.htrSample;
+      const { image, polygon, ...line } = this.htrLine;
+      this.htrSaving = true;
+      this.htrMessage = '';
+      try {
+        const res = await fetch('/api/htr_feedback', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            config: sample.config, resolved: sample.resolved, page_text: sample.transcript,
+            page_image: sample.page_image, line_image: image, line,
+            scope: this.htrScope, note: this.htrNote,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Could not save feedback.');
+        this.htrReviews = [data, ...this.htrReviews].slice(0, 50);
+        this.htrMessage = 'Saved.';
+        this.htrNote = '';
+      } catch (err) {
+        this.htrMessage = err.message;
+      } finally {
+        this.htrSaving = false;
       }
     },
 

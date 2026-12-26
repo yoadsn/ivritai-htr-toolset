@@ -25,6 +25,8 @@ for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXP
 
 from google.cloud import storage
 
+from document_synth.crossouts import CROSSOUT_MODES
+from document_synth.overcrops import DEFAULT_OVERCROP_RATE
 from document_synth.htr_lines import (
     _init_bytes_worker,
     generate_shard_tar,
@@ -177,6 +179,8 @@ def run_task(args: argparse.Namespace) -> None:
                     jpeg_quality=int(args.jpeg_quality),
                     executor=ex,
                     verbose=True,
+                    crossouts=args.crossouts,
+                    overcrop_rate=args.overcrop_rate,
                 )
                 self_mb, child_mb = peak_rss_mb()
                 stats["task_index"] = task_index
@@ -285,11 +289,15 @@ def main() -> None:
     p.add_argument("--heldout-writers", type=int, default=int(os.environ.get("HELDOUT_WRITERS", "20")))
     p.add_argument("--workers", type=int, default=int(os.environ.get("WORKERS", "8")))
     p.add_argument("--jpeg-quality", type=int, default=int(os.environ.get("JPEG_QUALITY", "93")))
+    p.add_argument("--crossouts", choices=CROSSOUT_MODES, default=os.environ.get("CROSSOUTS", "off"))
+    p.add_argument("--overcrop-rate", type=float, default=os.environ.get("OVERCROP_RATE", str(DEFAULT_OVERCROP_RATE)))
     p.add_argument("--overwrite", action="store_true", default=os.environ.get("OVERWRITE", "0") == "1")
     p.add_argument("--work-dir", default=os.environ.get("WORK_DIR", "/tmp/htr_gen_work"))
     p.add_argument("--task-index", type=int, default=int(os.environ.get("CLOUD_RUN_TASK_INDEX", "0")))
     p.add_argument("--task-count", type=int, default=int(os.environ.get("CLOUD_RUN_TASK_COUNT", "1")))
     args = p.parse_args()
+    if not 0 <= args.overcrop_rate <= 1:
+        p.error("--overcrop-rate must be between 0 and 1")
 
     if not args.gcs_output_uri:
         raise SystemExit("ERROR: --gcs-output-uri (or GCS_OUTPUT_URI env var) is required.")

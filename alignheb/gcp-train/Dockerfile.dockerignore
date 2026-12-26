@@ -20,6 +20,8 @@ alignheb/gcp-train/**
 document_synth/**
 !document_synth/__init__.py
 !document_synth/synth.py
+!document_synth/crossouts.py
+!document_synth/overcrops.py
 !document_synth/page3d.py
 !document_synth/hebrew_words.txt
 !document_synth/english_words.txt

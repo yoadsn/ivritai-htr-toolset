@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 import json
 from pathlib import Path
 import tarfile
@@ -9,11 +10,13 @@ import tempfile
 import unittest
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFont
 
+from document_synth.crossouts import CROSSOUT_STYLES, _wavy_scribble_path, draw_crossout, plan_crossout
 from document_synth.htr_lines import (
     HEBREW_LETTER_SET,
     HebrewTextSampler,
+    _resolve_overcrop_rate,
     build_qa_html,
     build_qa_sheet,
     clean_hebrew_token,
@@ -22,12 +25,21 @@ from document_synth.htr_lines import (
     extract_line_cutout,
     generate_shard_tar,
     generate_split,
+    mixed_token_spec,
     split_writer_fonts,
 )
-from document_synth.synth import SynthConfig, _htr_word_to_visual, generate_full_page
+from document_synth.overcrops import DEFAULT_OVERCROP_RATE, measure_overcrop
+from document_synth.synth import SynthConfig, _htr_word_to_visual, _sample_mixed_htr_token, generate_full_page
 
 
 class TestHtrLines(unittest.TestCase):
+    def test_overcrop_defaults_apply_only_to_training(self):
+        self.assertEqual(_resolve_overcrop_rate(None, "train"), DEFAULT_OVERCROP_RATE)
+        self.assertEqual(_resolve_overcrop_rate(None, "holdout"), 0)
+        self.assertEqual(_resolve_overcrop_rate(0, "train"), 0)
+        with self.assertRaises(ValueError):
+            _resolve_overcrop_rate(float("nan"), "train")
+
     def test_no_forbidden_imports(self):
         path = Path(__file__).with_name("htr_lines.py")
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -65,11 +77,44 @@ class TestHtrLines(unittest.TestCase):
         self.assertEqual(_htr_word_to_visual("שלום."), ".םולש")
         self.assertEqual(_htr_word_to_visual("(שלום)"), "(םולש)")
         self.assertEqual(_htr_word_to_visual('צה"ל'), 'ל"הצ')
+        self.assertEqual(_htr_word_to_visual("2א"), "א2")
+        self.assertEqual(_htr_word_to_visual("5מ׳"), "׳מ5")
+        self.assertEqual(_htr_word_to_visual("472-א"), "א-472")
+        self.assertEqual(_htr_word_to_visual("56ר2"), "2ר56")
 
         spans = extract_clean_hebrew_spans("שָׁלוֹם עולם טוב מאוד היום. English 123 כאן נבדוק משפט שני ארוך יותר.")
         self.assertGreaterEqual(len(spans), 2)
         for sp in spans:
             self.assertNotRegex(sp, r"[0-9A-Za-z\u0591-\u05c7]")
+
+    def test_mixed_token_font_coverage_and_full_targets(self):
+        extras = "0123456789-׳"
+        rng = np.random.default_rng(17)
+        self.assertIsNone(_sample_mixed_htr_token(rng, "-׳"))
+        kinds = set()
+        for _ in range(30):
+            _, token, kind = _sample_mixed_htr_token(rng, extras)
+            self.assertRegex(token, r"[0-9]")
+            self.assertRegex(token, r"[א-ת]")
+            self.assertLessEqual(set(token) - HEBREW_LETTER_SET, set(extras))
+            kinds.add(kind)
+        self.assertEqual(kinds, {"section", "unit", "hyphenated_id", "alphanumeric_id"})
+
+        font = next(f for f in eligible_hebrew_fonts() if set(extras) <= set(f["mixed_token_chars"]))
+        words = "שלום עולם היום מחר דוגמה סיפור מסיבה אחרת כתיבה עברית עכשיו".split()
+        page = generate_full_page(
+            SynthConfig(seed=44, domain="hebrew_hand", composition="full_dense", curl="off",
+                        page_3d="off", clutter="off", allow_surround=False),
+            page_w=768, page_h=960,
+            htr_spec={"font_archive_path": font["path"], "sample_words_fn": lambda r, n: (words, "test"),
+                      **mixed_token_spec(font, 1.0)},
+        )
+        self.assertIsNotNone(page["transcript"])
+        mixed_lines = [line for line in page["htr_lines"] if "mixed_token" in line]
+        self.assertGreater(len(mixed_lines), 0)
+        for line in mixed_lines:
+            self.assertIn(line["mixed_token"]["token"], line["text"].split())
+            self.assertIn(line["text"], page["transcript"].splitlines())
 
     def test_full_page_htr_lines_2d_and_3d(self):
         fonts = eligible_hebrew_fonts()
@@ -98,24 +143,159 @@ class TestHtrLines(unittest.TestCase):
                 "font_archive_path": font_entry["path"],
                 "sample_words_fn": lambda r, tc: sampler.sample_words(r, tc, supported_punct),
                 "skip_skeleton": True,
+                "overcrop_rate": 1.0,
             }
             page = generate_full_page(cfg, page_w=960, page_h=1152, htr_spec=htr_spec)
             lines = page.get("htr_lines", [])
             self.assertGreaterEqual(len(lines), 3, f"Expected >=3 HTR lines for page_3d={page_3d}")
             rng = np.random.default_rng(42)
             extracted = 0
+            clipped = 0
             for ln in lines:
                 self.assertTrue(any(c in HEBREW_LETTER_SET for c in ln["text"]))
                 self.assertEqual(len(ln["polygon_px"]), 32)
-                out = extract_line_cutout(page["raster"], page["alpha_gt"], ln, rng)
+                crop_info = {}
+                out = extract_line_cutout(
+                    page["raster"], page["alpha_gt"], ln, rng, overcrop_info=crop_info, overcrop_seed=42,
+                )
                 if out is not None:
                     crop, style = out
                     self.assertIsInstance(crop, Image.Image)
                     self.assertIn(style, ("raw_rect", "clean_white"))
                     self.assertGreaterEqual(crop.width, 48)
-                    self.assertGreaterEqual(crop.height, 24)
+                    self.assertGreaterEqual(crop.height, 16 if crop_info else 24)
                     extracted += 1
+                    if crop_info:
+                        self.assertGreaterEqual(crop_info["retained_ink_fraction"], 0.72)
+                        self.assertLessEqual(crop_info["inset_fraction"][1], 0.30)
+                        clipped += 1
             self.assertGreaterEqual(extracted, 3)
+            self.assertGreaterEqual(clipped, 1, f"No crops track ink through page_3d={page_3d}")
+
+    def test_side_overcrop_preserves_a_narrow_terminal_glyph(self):
+        alpha = np.zeros((40, 160), dtype=np.float32)
+        alpha[8:28, 8:12] = 1.0
+        alpha[6:34, 18:145] = 1.0
+        terminal_x, terminal_y = np.meshgrid(np.arange(8, 12), np.arange(8, 20))
+        body_x, body_y = np.meshgrid(np.arange(25, 37), np.arange(10, 14))
+        glyphs = np.array([
+            np.column_stack([terminal_x.ravel(), terminal_y.ravel()]),
+            np.column_stack([body_x.ravel(), body_y.ravel()]),
+        ])
+        box, info = measure_overcrop(alpha, glyphs, 40, np.random.default_rng(44), "left")
+        # Losing the tiny letter would pass the total-ink check; the glyph guard
+        # allows only one column of it to be clipped.
+        self.assertEqual(box[0], 9)
+        self.assertEqual(info["inset_px"], [1, 0, 0, 0])
+        self.assertEqual(info["min_glyph_ink_fraction"], 0.75)
+
+    def test_crossout_targets_and_cutout_geometry(self):
+        words = "שלום עולם היום מחר דוגמה סיפור מסיבה אחרת כתיבה עברית עכשיו".split()
+        spec = {
+            "font_archive_path": eligible_hebrew_fonts()[0]["path"],
+            "sample_words_fn": lambda rng, chars: (words, "fixture"),
+            "line_spacing_range": (59, 60),
+        }
+        base = SynthConfig(
+            seed=44, size=512, domain="hebrew_hand", composition="full_dense",
+            pen="ballpoint", ruling="ruled", bleed="off", curl="off", page_3d="off",
+            clutter="off", annotations="off", degrade="off", allow_surround=False,
+        )
+
+        for mode in ("word", "phrase", "false_start", "replacement", "full_line"):
+            with self.subTest(mode=mode):
+                style = "wavy_scribble" if mode in ("word", "full_line") else "single"
+                cfg = replace(base, crossouts=mode, crossout_rate=0.5, crossout_style=style)
+                page = generate_full_page(cfg, page_w=768, page_h=960, htr_spec=spec)
+                lines = page["htr_lines"]
+                self.assertEqual(page["transcript"], "\n".join(line["text"] for line in lines if line["text"]))
+                edited = [line for line in lines if "artifact" in line]
+                self.assertTrue(edited)
+                for line in edited:
+                    artifact = line["artifact"]
+                    self.assertEqual(artifact["case"], mode)
+                    self.assertEqual(artifact["style"], style)
+                    at = artifact["word_index"]
+                    target = line["text"].split()
+                    deleted = artifact["deleted"].split()
+                    replacement = artifact["replacement"].split()
+                    if mode == "full_line":
+                        self.assertEqual(line["text"], "")
+                        self.assertEqual(deleted, words[:len(deleted)])
+                    elif mode == "false_start":
+                        self.assertEqual(target, words[:len(target)])
+                        self.assertTrue(target[at].startswith(deleted[0]))
+                        self.assertNotEqual(target[at], deleted[0])
+                    else:
+                        self.assertEqual(target[at:at + len(replacement)], replacement)
+                        self.assertEqual(
+                            target[:at] + deleted + target[at + len(replacement):],
+                            words[:len(target) + len(deleted) - len(replacement)],
+                        )
+                        self.assertEqual(bool(replacement), mode == "replacement")
+                self.assertTrue(any(
+                    extract_line_cutout(page["raster"], page["alpha_gt"], line, np.random.default_rng(9),
+                                        clean_white_prob=1.0) is not None
+                    for line in edited
+                ))
+
+    def test_crossouts_reach_ink_centers_and_reject_printed_faces(self):
+        # The middle word sits well below the others, as can happen with hand drift
+        # and long ascenders. A single line based on the span's bounding box misses it.
+        words = []
+        for x, y in ((110, 25), (60, 43), (10, 22)):
+            glyph = Image.new("L", (34, 14), 255)
+            words.append((glyph, x, y, x, y, x + glyph.width, y + glyph.height, y + glyph.height))
+        for style in CROSSOUT_STYLES[1:]:
+            with self.subTest(style=style):
+                ink = Image.new("L", (160, 75))
+                draw_crossout(np.random.default_rng(8), ink, (10, 22, 144, 57), words, style, 3, 1)
+                for _, _, _, left, top, right, bottom, _ in words:
+                    middle = (top + bottom) // 2
+                    for cx in (left + 5, (left + right) // 2, right - 5):
+                        self.assertIsNotNone(ink.crop((cx - 2, middle - 3, cx + 3, middle + 4)).getbbox())
+
+        with self.assertRaisesRegex(ValueError, "handwriting face"):
+            generate_full_page(
+                SynthConfig(domain="hebrew_hand", crossouts="word"),
+                htr_spec={"font_archive_path": "fonts/oheitanrosenzweig/OHEitanRosenzweig-StamKav.otf"},
+            )
+
+    def test_crossout_width_follows_rendered_handwriting(self):
+        widths = []
+        for glyph_width in (3, 7):
+            # Two stems with identical extents and pen settings, differing only in weight.
+            glyph = Image.new("L", (40, 30))
+            glyph.paste(255, (0, 0, glyph_width, 30))
+            glyph.paste(255, (40 - glyph_width, 0, 40, 30))
+            words = [(glyph, 10, 10, 10, 10, 50, 40, 40)]
+            ink = Image.new("L", (64, 54))
+            draw_crossout(np.random.default_rng(8), ink, (10, 10, 50, 40), words, "single", 2, 1)
+            widths.append(np.count_nonzero(np.asarray(ink)[:, 30]))
+        self.assertGreaterEqual(widths[1], widths[0] + 3)
+
+    def test_wavy_scribble_moves_vertically_and_doubles_back(self):
+        x = np.linspace(10, 85, 32)
+        baseline = np.full_like(x, 40)
+        path = _wavy_scribble_path(np.random.default_rng(44), x, baseline, body_height=24)
+        dx, dy = np.diff(path, axis=0).T
+        self.assertGreater(np.sum(dx[dx > 0]), 5)
+        self.assertGreater(np.sum(np.abs(dy)), np.sum(np.abs(dx)))
+        self.assertGreater(np.ptp(path[:, 1]), 14)
+
+    def test_false_start_leaves_more_clearance_in_dense_ink(self):
+        font = ImageFont.load_default()
+        words = ["first", "second", "third"]
+        fitted = [(word, word[::-1], font.getbbox(word[::-1]), 10.0) for word in words]
+        gaps = []
+        for dense in (False, True):
+            edited, _, stop, _, _ = plan_crossout(
+                np.random.default_rng(5), "false_start", fitted, words, font,
+                lambda word: word[::-1], 10.0, 300.0, dense_ink=dense,
+            )
+            gaps.append(edited[stop][3])
+        self.assertLessEqual(gaps[0], 3.4)
+        self.assertGreaterEqual(gaps[1], 5.2)
 
     def test_generate_split_and_qa_sheet_smoke(self):
         _, val_fonts = split_writer_fonts(seed=731, heldout_count=20)
@@ -135,6 +315,7 @@ class TestHtrLines(unittest.TestCase):
             )
             self.assertEqual(len(recs), 8)
             self.assertEqual(stats["num_samples"], 8)
+            self.assertEqual(stats["overcrop_count"], 0)
             rows = [json.loads(ln) for ln in (out_dir / "val_heldout_writers.jsonl").read_text(encoding="utf-8").splitlines()]
             self.assertEqual(len(rows), 8)
             required_keys = {"image", "text", "font_id", "writer", "pen", "ruling", "bleed", "source"}
@@ -166,9 +347,11 @@ class TestHtrLines(unittest.TestCase):
                 shard_id="train_0000",
                 workers=1,
                 verbose=False,
+                overcrop_rate=1.0,
             )
             self.assertEqual(len(recs), 6)
             self.assertEqual(stats["num_samples"], 6)
+            self.assertGreater(stats["overcrop_count"], 0)
             self.assertGreater(stats["tar_bytes"], 1000)
             self.assertEqual(len(stats["tar_sha256"]), 64)
 
@@ -177,6 +360,8 @@ class TestHtrLines(unittest.TestCase):
                 names = set(tf.getnames())
                 self.assertIn("train.jsonl", names)
                 self.assertIn("shard_0000.jsonl", names)
+                embedded = [json.loads(row) for row in tf.extractfile("train.jsonl")]
+                self.assertEqual(embedded, recs)
                 tf.extractall(extract_dir)
             for row in recs:
                 self.assertTrue(row["image"].startswith("train_images/s0000_"))

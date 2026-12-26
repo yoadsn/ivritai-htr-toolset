@@ -16,6 +16,7 @@ import argparse
 import base64
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from dataclasses import replace
 from functools import lru_cache
 import hashlib
 import html
@@ -34,6 +35,8 @@ from fontTools.ttLib import TTFont
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from document_synth.crossouts import CROSSOUT_MODES
+from document_synth.overcrops import DEFAULT_OVERCROP_RATE, measure_overcrop
 from document_synth.synth import (
     HEBREW_WORDS,
     SynthConfig,
@@ -41,6 +44,7 @@ from document_synth.synth import (
     _hebrew_font_bytes,
     _hebrew_font_catalog,
     _htr_word_to_visual,
+    _is_regular_oh_handwriting_font,
     _printed_hebrew_fonts,
     generate_full_page,
 )
@@ -50,6 +54,7 @@ HEBREW_LETTER_SET: frozenset[str] = frozenset(HEBREW_LETTERS)
 FINAL_AND_RARE_LETTERS: frozenset[str] = frozenset("ךםןףץטזצגסעפכ")
 SAFE_PUNCT: str = ".,?!:-\"'()"
 SAFE_PUNCT_SET: frozenset[str] = frozenset(SAFE_PUNCT)
+MIXED_TOKEN_RATE = 0.003
 
 _NIQQUD_RE = re.compile(r"[\u0591-\u05c7\u200b-\u200f\u202a-\u202e\ufeff]")
 _NORM_TRANS = str.maketrans(
@@ -91,11 +96,8 @@ def eligible_hebrew_fonts() -> tuple[dict[str, Any], ...]:
 
     for idx, archive_path in enumerate(hand):
         p = PurePosixPath(archive_path)
-        name = p.stem.lower()
         writer = p.parent.name.lower()
-        if not writer.startswith("oh") or writer == "oh":
-            continue
-        if not name.endswith("-regular") or any(x in name for x in ("dfus", "serif", "graffiti", "stam")):
+        if not _is_regular_oh_handwriting_font(archive_path):
             continue
         if writer in selected:
             continue
@@ -121,6 +123,7 @@ def eligible_hebrew_fonts() -> tuple[dict[str, Any], ...]:
             "path": archive_path,
             "blacklist": "".join(sorted(bl)),
             "supported_punct": "".join(sorted(supported_punct)),
+            "mixed_token_chars": "".join(c for c in "0123456789-׳'" if ord(c) in cmap and c not in bl),
         }
     return tuple(selected.values())
 
@@ -469,6 +472,9 @@ def extract_line_cutout(
     *,
     max_edge: int = 1024,
     clean_white_prob: float = 0.20,
+    overcrop_info: dict | None = None,
+    overcrop_mode: str = "mixed",
+    overcrop_seed: int | None = None,
 ) -> tuple[Image.Image, str] | None:
     """Extract an upright, realistic ORLI/Sinai-style single-line RGB cutout from a full page.
 
@@ -594,6 +600,24 @@ def extract_line_cutout(
     else:
         style = "raw_rect"
 
+    if overcrop_info is not None and "glyph_points" in line:
+        glyphs = line["glyph_points"] - np.array([rx0, ry0], dtype=np.float32)
+        if abs(rot_apply) > 0.35:
+            glyphs = _rotate_points_ccw(glyphs.reshape(-1, 2), cx, cy, rot_apply).reshape(glyphs.shape)
+        glyphs -= np.array([cx0, cy0], dtype=np.float32)
+        overcrop_rng = np.random.default_rng(overcrop_seed) if overcrop_seed is not None else rng
+        result = measure_overcrop(crop_a * m_in, glyphs, font_px, overcrop_rng, overcrop_mode)
+        if result is not None:
+            box, info = result
+            crop = crop.crop(box)
+            overcrop_info.update(info)
+            text = line["text"]
+            overcrop_info.update({
+                "word_lengths": [sum(c in HEBREW_LETTER_SET for c in word) for word in text.split()],
+                "lamed_count": text.count("ל"),
+                "potential_descender_count": sum(c in "ךןףץק" for c in text),
+            })
+
     if max(crop.width, crop.height) > max_edge:
         scale = float(max_edge) / float(max(crop.width, crop.height))
         crop = crop.resize(
@@ -633,7 +657,28 @@ def _init_worker(
     _WORKER_JPEG_QUALITY = int(jpeg_quality)
 
 
-def _render_page_task(task: tuple[int, int, int]) -> list[dict[str, Any]]:
+def _resolve_overcrop_rate(rate: float | None, texture_split: str) -> float:
+    if rate is None:
+        return DEFAULT_OVERCROP_RATE if texture_split == "train" else 0.0
+    if not 0 <= rate <= 1:
+        raise ValueError("Overcrop rate must be between 0 and 1")
+    return rate
+
+
+def _overcrop_candidate_rate(rate: float) -> float:
+    # In the Hebrew exporter smoke run, about 88% of selected lines admitted
+    # a safe crop. Select a few extra candidates to target the emitted rate.
+    return min(1.0, rate / 0.88)
+
+
+def mixed_token_spec(font_entry: dict, rate: float) -> dict:
+    chars = font_entry.get("mixed_token_chars", "")
+    return {"mixed_token_chars": chars, "mixed_token_rate": rate if any(c in chars for c in "123456789") else 0.0}
+
+
+def _render_page_task(
+    task: tuple[int, int, int], crossouts: str = "off", overcrop_rate: float = 0.0,
+) -> list[dict[str, Any]]:
     """Worker: synthesize one full page and save its verified single-line cutouts."""
     page_idx, page_seed, max_lines_from_page = task
     assert _WORKER_SAMPLER is not None and _WORKER_FONTS is not None and _WORKER_OUT_IMG_DIR is not None
@@ -648,6 +693,7 @@ def _render_page_task(task: tuple[int, int, int]) -> list[dict[str, Any]]:
         seed=int(rng.integers(0, 2**31 - 1)),
         texture_split=_WORKER_TEXTURE_SPLIT,
     )
+    cfg = replace(cfg, crossouts=crossouts)
 
     def _sample_words(line_rng: np.random.Generator, target_chars: int) -> tuple[list[str], str]:
         return _WORKER_SAMPLER.sample_words(line_rng, target_chars, supported_punct)
@@ -657,6 +703,8 @@ def _render_page_task(task: tuple[int, int, int]) -> list[dict[str, Any]]:
         "sample_words_fn": _sample_words,
         "line_spacing_range": line_spacing_range,
         "skip_skeleton": True,
+        "overcrop_rate": _overcrop_candidate_rate(overcrop_rate),
+        **mixed_token_spec(font_entry, MIXED_TOKEN_RATE if _WORKER_TEXTURE_SPLIT == "train" else 0.0),
     }
     page = generate_full_page(cfg, page_w=page_w, page_h=page_h, htr_spec=htr_spec)
     htr_lines = page.get("htr_lines") or []
@@ -676,7 +724,9 @@ def _render_page_task(task: tuple[int, int, int]) -> list[dict[str, Any]]:
 
     for li in indices:
         ln = htr_lines[li]
-        out = extract_line_cutout(im_page, alpha_gt, ln, rng)
+        overcrop = {}
+        out = extract_line_cutout(im_page, alpha_gt, ln, rng, overcrop_info=overcrop,
+                                  overcrop_seed=page_seed + li)
         if out is None:
             continue
         crop, crop_style = out
@@ -688,6 +738,9 @@ def _render_page_task(task: tuple[int, int, int]) -> list[dict[str, Any]]:
                 "id": f"p{page_idx:05d}_l{li:02d}",
                 "image": f"{_WORKER_REL_IMG_PREFIX}/{fname}",
                 "text": ln["text"],
+                **({"artifact": ln["artifact"]} if "artifact" in ln else {}),
+                **({"overcrop": overcrop} if overcrop else {}),
+                **({"mixed_token": ln["mixed_token"]} if "mixed_token" in ln else {}),
                 "font_id": font_entry["id"],
                 "writer": font_entry["writer"],
                 "group": font_entry["writer"],
@@ -721,8 +774,11 @@ def generate_split(
     max_lines_per_page: int = 24,
     jpeg_quality: int = 93,
     verbose: bool = True,
+    crossouts: str = "off",
+    overcrop_rate: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Generate ``target_lines`` exact-GT single-line cutouts into ``out_dir`` with multiprocessing."""
+    overcrop_rate = _resolve_overcrop_rate(overcrop_rate, texture_split)
     out_dir.mkdir(parents=True, exist_ok=True)
     img_dir = out_dir / img_subdir
     img_dir.mkdir(parents=True, exist_ok=True)
@@ -738,7 +794,7 @@ def generate_split(
         _init_worker(corpus_str, fonts, texture_split, str(img_dir), img_subdir, jpeg_quality)
         while len(all_records) < target_lines:
             pseed = base_seed + page_counter * 10007
-            recs = _render_page_task((page_counter, pseed, max_lines_per_page))
+            recs = _render_page_task((page_counter, pseed, max_lines_per_page), crossouts, overcrop_rate)
             page_counter += 1
             pages_rendered += 1
             all_records.extend(recs)
@@ -757,7 +813,7 @@ def generate_split(
                     for k in range(n_submit)
                 ]
                 page_counter += n_submit
-                futs = [ex.submit(_render_page_task, t) for t in tasks]
+                futs = [ex.submit(_render_page_task, t, crossouts, overcrop_rate) for t in tasks]
                 for fut in as_completed(futs):
                     recs = fut.result()
                     pages_rendered += 1
@@ -800,6 +856,7 @@ def generate_split(
 
     elapsed = time.perf_counter() - t0
     stats = summarize_records(final_records, elapsed_sec=elapsed, pages_rendered=pages_rendered)
+    stats["overcrop_rate"] = overcrop_rate
     return final_records, stats
 
 
@@ -817,7 +874,9 @@ def _init_bytes_worker(
     _WORKER_JPEG_QUALITY = int(jpeg_quality)
 
 
-def _render_page_bytes_task(task: tuple[int, int, int, int]) -> list[tuple[dict[str, Any], bytes]]:
+def _render_page_bytes_task(
+    task: tuple[int, int, int, int], crossouts: str = "off", overcrop_rate: float = 0.0,
+) -> list[tuple[dict[str, Any], bytes]]:
     """Worker: synthesize one full page and return (record_meta, jpeg_bytes) pairs."""
     page_idx, page_seed, max_lines_from_page, writer_offset = task
     assert _WORKER_SAMPLER is not None and _WORKER_FONTS is not None
@@ -831,6 +890,7 @@ def _render_page_bytes_task(task: tuple[int, int, int, int]) -> list[tuple[dict[
         seed=int(rng.integers(0, 2**31 - 1)),
         texture_split=_WORKER_TEXTURE_SPLIT,
     )
+    cfg = replace(cfg, crossouts=crossouts)
 
     def _sample_words(line_rng: np.random.Generator, target_chars: int) -> tuple[list[str], str]:
         return _WORKER_SAMPLER.sample_words(line_rng, target_chars, supported_punct)
@@ -840,6 +900,8 @@ def _render_page_bytes_task(task: tuple[int, int, int, int]) -> list[tuple[dict[
         "sample_words_fn": _sample_words,
         "line_spacing_range": line_spacing_range,
         "skip_skeleton": True,
+        "overcrop_rate": _overcrop_candidate_rate(overcrop_rate),
+        **mixed_token_spec(font_entry, MIXED_TOKEN_RATE if _WORKER_TEXTURE_SPLIT == "train" else 0.0),
     }
     page = generate_full_page(cfg, page_w=page_w, page_h=page_h, htr_spec=htr_spec)
     htr_lines = page.get("htr_lines") or []
@@ -858,7 +920,9 @@ def _render_page_bytes_task(task: tuple[int, int, int, int]) -> list[tuple[dict[
 
     for li in indices:
         ln = htr_lines[li]
-        out = extract_line_cutout(im_page, alpha_gt, ln, rng)
+        overcrop = {}
+        out = extract_line_cutout(im_page, alpha_gt, ln, rng, overcrop_info=overcrop,
+                                  overcrop_seed=page_seed + li)
         if out is None:
             continue
         crop, crop_style = out
@@ -867,6 +931,9 @@ def _render_page_bytes_task(task: tuple[int, int, int, int]) -> list[tuple[dict[
         rec = {
             "_sort_key": (page_idx, li),
             "text": ln["text"],
+            **({"artifact": ln["artifact"]} if "artifact" in ln else {}),
+            **({"overcrop": overcrop} if overcrop else {}),
+            **({"mixed_token": ln["mixed_token"]} if "mixed_token" in ln else {}),
             "font_id": font_entry["id"],
             "writer": font_entry["writer"],
             "group": font_entry["writer"],
@@ -906,12 +973,15 @@ def generate_shard_tar(
     jpeg_quality: int = 93,
     executor: ProcessPoolExecutor | None = None,
     verbose: bool = True,
+    crossouts: str = "off",
+    overcrop_rate: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Stream-generate a single deterministic uncompressed .tar shard with minimal /tmp usage.
 
     Workers return encoded JPEG bytes directly to the parent process, which streams each
     cutout straight into ``tar_path`` (zero loose image files on tmpfs).
     """
+    overcrop_rate = _resolve_overcrop_rate(overcrop_rate, texture_split)
     tar_path.parent.mkdir(parents=True, exist_ok=True)
     jsonl_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -962,7 +1032,7 @@ def generate_shard_tar(
                 if ex is None:
                     pseed = base_seed + page_counter * 10007
                     batch_items = _render_page_bytes_task(
-                        (page_counter, pseed, max_lines_per_page, writer_offset)
+                        (page_counter, pseed, max_lines_per_page, writer_offset), crossouts, overcrop_rate,
                     )
                     page_counter += 1
                     pages_rendered += 1
@@ -976,7 +1046,7 @@ def generate_shard_tar(
                         for k in range(n_submit)
                     ]
                     page_counter += n_submit
-                    futs = [ex.submit(_render_page_bytes_task, t) for t in tasks]
+                    futs = [ex.submit(_render_page_bytes_task, t, crossouts, overcrop_rate) for t in tasks]
                     batch_items_all: list[tuple[dict[str, Any], bytes]] = []
                     for fut in as_completed(futs):
                         batch_items_all.extend(fut.result())
@@ -1022,6 +1092,8 @@ def generate_shard_tar(
             "tar_sha256": h.hexdigest(),
             "base_seed": int(base_seed),
             "writer_offset": int(writer_offset),
+            "crossouts": crossouts,
+            "overcrop_rate": overcrop_rate,
         }
     )
     return final_records, stats
@@ -1044,12 +1116,19 @@ def summarize_records(
     vocab = Counter(w for r in records for w in r["text"].split())
     char_counts = Counter(c for r in records for c in r["text"] if c != " ")
     heb_letter_counts = {ch: char_counts.get(ch, 0) for ch in HEBREW_LETTERS}
+    crossout_counts = Counter(r["artifact"]["case"] for r in records if "artifact" in r)
+    overcrop_counts = Counter(r["overcrop"]["mode"] for r in records if "overcrop" in r)
+    mixed_token_counts = Counter(r["mixed_token"]["kind"] for r in records if "mixed_token" in r)
 
     def _med(arr: list[int]) -> int:
         return arr[len(arr) // 2]
 
     return {
         "num_samples": n,
+        "overcrop_count": sum(overcrop_counts.values()),
+        "overcrop_by_mode": dict(overcrop_counts),
+        "mixed_token_count": sum(mixed_token_counts.values()),
+        "mixed_token_by_kind": dict(mixed_token_counts),
         "pages_rendered": pages_rendered,
         "lines_per_page_avg": round(n / max(1, pages_rendered), 2) if pages_rendered else None,
         "elapsed_sec": round(elapsed_sec, 2),
@@ -1071,6 +1150,7 @@ def summarize_records(
         "by_page_3d": dict(Counter(r["page_3d"] for r in records)),
         "hebrew_letter_min_count": min(heb_letter_counts.values()),
         "hebrew_letter_counts": heb_letter_counts,
+        **({"by_crossout_case": dict(crossout_counts), "empty_targets": clens.count(0)} if crossout_counts else {}),
     }
 
 
@@ -1342,7 +1422,15 @@ def main() -> None:
     p.add_argument("--corpus-cache", type=Path, default=None, help="Path to cached cleaned Hebrew prose lines file")
     p.add_argument("--qa-samples", type=int, default=20, help="Number of samples in qa_sheet.png")
     p.add_argument("--jpeg-quality", type=int, default=93, help="JPEG quality for saved line cutouts")
+    p.add_argument("--crossouts", choices=CROSSOUT_MODES, default="off",
+                   help="Enable handwritten deletions in training lines; validation stays unchanged")
+    p.add_argument("--overcrop-rate", type=float, default=DEFAULT_OVERCROP_RATE,
+                   help="Fraction of training lines selected for guarded overcropping (default: 0.05)")
     args = p.parse_args()
+    try:
+        _resolve_overcrop_rate(args.overcrop_rate, "train")
+    except ValueError as exc:
+        p.error(str(exc))
 
     out_dir = args.out_dir.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1376,6 +1464,8 @@ def main() -> None:
             texture_split="train",
             workers=args.workers,
             jpeg_quality=args.jpeg_quality,
+            crossouts=args.crossouts,
+            overcrop_rate=args.overcrop_rate,
         )
 
     val_records: list[dict[str, Any]] = []
@@ -1408,6 +1498,8 @@ def main() -> None:
         "generator": "document_synth.htr_lines",
         "seed": args.seed,
         "writer_split_seed": args.writer_split_seed,
+        "crossouts": args.crossouts,
+        "overcrop_rate": args.overcrop_rate,
         "total_elapsed_sec": total_sec,
         "corpus_cache": str(corpus_path) if corpus_path else None,
         "train": train_stats,

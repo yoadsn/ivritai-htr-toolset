@@ -75,6 +75,7 @@ ORIENT_RUNS_DIR = HERE.parent / "orient_heb" / "runs"
 ORLI_FEEDBACK_DIR = HERE.parent / "orli_ft" / "feedback"
 ORLI_FEEDBACK_SAMPLES_DIR = ORLI_FEEDBACK_DIR / "samples"
 ORLI_FEEDBACK_JSONL = ORLI_FEEDBACK_DIR / "feedback.jsonl"
+HTR_FEEDBACK_DIR = HERE.parent / "data" / "htr_feedback"
 
 _LOCK = threading.Lock()
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_.-]{2,120}$")
@@ -2376,6 +2377,129 @@ def _decode_data_url_image(data_url: str) -> Image.Image | None:
     return Image.open(io.BytesIO(raw_bytes)).convert("RGB")
 
 
+def build_htr_artifact_preview(q: dict) -> dict:
+    """Show verified Hebrew handwriting artifacts with their exact targets."""
+    from dataclasses import replace
+
+    from document_synth.crossouts import CROSSOUT_MODES
+    from document_synth.htr_lines import eligible_hebrew_fonts, extract_line_cutout, mixed_token_spec, sample_htr_page_config
+    from document_synth.overcrops import OVERCROP_MODES
+    from document_synth.synth import _default_htr_spec, generate_full_page
+
+    seed = int(q.get("seed", ["44"])[0])
+    if not 0 <= seed < 2**31:
+        raise ValueError("Seed must be between 0 and 2147483647")
+    mode = q.get("case", ["mixed"])[0]
+    overcrop = mode == "overcrop"
+    mixed_token = mode == "mixed_token"
+    crossout = not (overcrop or mixed_token)
+    if overcrop:
+        style = q.get("crop_mode", ["mixed"])[0]
+    elif crossout:
+        style = q.get("style", ["auto"])[0]
+    else:
+        style = "mixed"
+    if overcrop and style not in OVERCROP_MODES:
+        raise ValueError("Choose an overcrop direction")
+    if crossout and mode not in CROSSOUT_MODES[1:]:
+        raise ValueError("Choose an HTR artifact")
+    if mixed_token:
+        fonts = [f for f in eligible_hebrew_fonts() if set("0123456789-׳") <= set(f["mixed_token_chars"])]
+        if not fonts:
+            raise ValueError("No handwriting fonts with the required numerals and geresh")
+    rng = np.random.default_rng(seed)
+    render_seed = seed
+    for _ in range(8):
+        base, _, _, _ = sample_htr_page_config(np.random.default_rng(render_seed), seed=render_seed)
+        cfg = replace(base, crossouts=mode if crossout else "off",
+                      crossout_style=style if crossout else "auto", crossout_rate=0.38,
+                      clutter="off", allow_surround=False).validate()
+        htr_spec = None
+        if overcrop:
+            htr_spec = {**_default_htr_spec(render_seed), "overcrop_rate": 1.0}
+        elif mixed_token:
+            font = fonts[int(np.random.default_rng(render_seed).integers(len(fonts)))]
+            htr_spec = {
+                **_default_htr_spec(render_seed), "font_archive_path": font["path"], **mixed_token_spec(font, 1.0),
+            }
+        page = generate_full_page(cfg, page_w=768, page_h=960, htr_spec=htr_spec)
+        crops = []
+        if page["transcript"] is not None:
+            crop_rng = np.random.default_rng(render_seed)
+            width, height = page["raster"].size
+            for number, line in enumerate(page["htr_lines"], 1):
+                if (crossout and "artifact" not in line) or (mixed_token and "mixed_token" not in line):
+                    continue
+                crop_info = {}
+                cutout = extract_line_cutout(
+                    page["raster"], page["alpha_gt"], line, crop_rng,
+                    overcrop_info=crop_info, overcrop_mode=style, overcrop_seed=render_seed + number - 1,
+                )
+                if cutout is not None and (not overcrop or crop_info):
+                    crop, crop_style = cutout
+                    crops.append({
+                        "number": number,
+                        "image": _data_url(crop),
+                        "text": line["text"],
+                        "artifact": line.get("artifact"),
+                        **({"overcrop": crop_info} if crop_info else {}),
+                        **({"mixed_token": line["mixed_token"]} if mixed_token else {}),
+                        "crop_style": crop_style,
+                        "polygon": " ".join(f"{1000*x/width:.2f},{1000*y/height:.2f}" for x, y in line["polygon_px"]),
+                    })
+            if crops:
+                return {
+                    "config": {"seed": seed, "render_seed": render_seed, "case": mode, "style": style},
+                    "page_image": _data_url(page["raster"]),
+                    "transcript": page["transcript"],
+                    "lines": crops,
+                    "resolved": {key: page["resolved"][key] for key in ("source", "pen", "ruling", "degrade")},
+                }
+        render_seed = int(rng.integers(0, 2**31 - 1))
+    raise ValueError("No complete page with a usable artifact crop for these settings. Try another seed.")
+
+
+def save_htr_feedback(payload: dict, feedback_dir: Path = HTR_FEEDBACK_DIR) -> dict:
+    """Keep the exact reviewed pixels and targets alongside the reviewer’s notes."""
+    scope = payload.get("scope")
+    note = str(payload.get("note") or "").strip()[:4000]
+    if scope not in ("page", "line"):
+        raise ValueError("Choose a review scope.")
+    if not note:
+        raise ValueError("Add a note about what should improve.")
+    page = _decode_data_url_image(payload.get("page_image", ""))
+    line = _decode_data_url_image(payload.get("line_image", ""))
+    if page is None or line is None:
+        raise ValueError("The reviewed page and line images are required.")
+
+    now = datetime.now(timezone.utc)
+    sample_id = f"{now.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex}"
+    sample_dir = feedback_dir / sample_id
+    record = {
+        "id": sample_id,
+        "created_at": now.isoformat(),
+        "scope": scope,
+        "note": note,
+        "config": payload["config"],
+        "resolved": payload["resolved"],
+        "page_text": payload["page_text"],
+        "line": payload["line"],
+        "files": {kind: f"/api/htr_feedback/{sample_id}/{kind}.png" for kind in ("page", "line")},
+    }
+    sample_dir.mkdir(parents=True)
+    (sample_dir / "page.png").write_bytes(_png_bytes(page))
+    (sample_dir / "line.png").write_bytes(_png_bytes(line))
+    meta_tmp = sample_dir / "meta.json.tmp"
+    meta_tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    meta_tmp.replace(sample_dir / "meta.json")
+    return record
+
+
+def list_htr_feedback(feedback_dir: Path = HTR_FEEDBACK_DIR) -> list[dict]:
+    paths = sorted(feedback_dir.glob("*/meta.json"), reverse=True)
+    return [json.loads(path.read_text(encoding="utf-8")) for path in paths[:50]]
+
+
 def save_orli_feedback(
     payload: dict,
     feedback_dir: Path | None = None,
@@ -3636,6 +3760,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, build_sample_payload(cfg), "application/json; charset=utf-8")
             if url.path == "/api/stage1_sample":
                 return self.respond(200, build_stage1_sample_payload(q), "application/json; charset=utf-8")
+            if url.path == "/api/htr_artifact_preview":
+                return self.respond(200, build_htr_artifact_preview(q), "application/json; charset=utf-8")
+            if url.path == "/api/htr_feedback":
+                return self.respond(200, {"items": list_htr_feedback()}, "application/json; charset=utf-8")
+            if url.path.startswith("/api/htr_feedback/"):
+                parts = url.path.removeprefix("/api/htr_feedback/").split("/")
+                if len(parts) != 2 or not re.fullmatch(r"\d{8}_\d{6}_[a-f0-9]{32}", parts[0]):
+                    raise ValueError("Invalid review ID")
+                if parts[1] not in ("page.png", "line.png"):
+                    raise ValueError("Invalid review image")
+                return self.respond(200, HTR_FEEDBACK_DIR.joinpath(*parts).read_bytes(), "image/png")
             if url.path == "/api/real_crop":
                 seed = int(q.get("seed", ["0"])[0])
                 size = int(q.get("size", ["384"])[0])
@@ -3678,6 +3813,12 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         q = parse_qs(url.query)
         try:
+            if url.path == "/api/htr_feedback":
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 10_000_000:
+                    raise ValueError("Invalid review size")
+                record = save_htr_feedback(json.loads(self.rfile.read(length)))
+                return self.respond(201, record, "application/json; charset=utf-8")
             if url.path == "/api/feedback":
                 length = int(self.headers.get("Content-Length", "0"))
                 if length <= 0 or length > 2_000_000:

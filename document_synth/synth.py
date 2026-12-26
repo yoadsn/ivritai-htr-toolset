@@ -24,6 +24,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import struct
 import zipfile
 
@@ -39,6 +40,10 @@ from scipy.ndimage import (
 )
 from skimage.morphology import skeletonize
 
+from document_synth.crossouts import (
+    CROSSOUT_MODES, CROSSOUT_STYLES, draw_crossout, draw_replacement, plan_crossout,
+)
+from document_synth.overcrops import word_ink_points
 from document_synth.page3d import BG_DEPTH_MODES, PAGE_3D_MODES, render_page_3d
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -247,6 +252,9 @@ class SynthConfig:
     marginalia: str = "off"
     layout: str = "off"
     allow_curl_rot90: bool = True
+    crossouts: str = "off"
+    crossout_style: str = "auto"
+    crossout_rate: float = 0.18  # Fraction of body lines eligible for a deletion when enabled.
 
     def validate(self) -> "SynthConfig":
         if self.size not in (256, 384, 512):
@@ -266,6 +274,8 @@ class SynthConfig:
             ("bg_depth", self.bg_depth, BG_DEPTH_MODES),
             ("marginalia", self.marginalia, MARGINALIA_MODES),
             ("layout", self.layout, ("off", "alternating", "a4", "a5", "note", "note_list", "list", "prose_list")),
+            ("crossouts", self.crossouts, CROSSOUT_MODES),
+            ("crossout_style", self.crossout_style, CROSSOUT_STYLES),
         )
         for name, val, allowed in checks:
             if val not in allowed:
@@ -274,6 +284,8 @@ class SynthConfig:
             raise ValueError(f"Unsupported texture_split: {self.texture_split!r}")
         if self.exotic_split not in ("train", "holdout", "off"):
             raise ValueError(f"Unsupported exotic_split: {self.exotic_split!r}")
+        if not 0.0 <= self.crossout_rate <= 1.0:
+            raise ValueError("crossout_rate must be between 0 and 1")
         return self
 
 
@@ -783,11 +795,81 @@ def _draw_casia_foreground(
 
 
 _RTL_PAREN_TRANS = str.maketrans("()", ")(")
+_HTR_DIGIT_RUN = re.compile(r"[0-9]+")
 
 
 def _htr_word_to_visual(word: str) -> str:
-    """Convert a pure-RTL logical Hebrew token (+ safe punctuation) to visual LTR order for BASIC Pillow."""
-    return word.translate(_RTL_PAREN_TRANS)[::-1]
+    """Convert a Hebrew token in an RTL line to the visual order for BASIC Pillow."""
+    visual = word.translate(_RTL_PAREN_TRANS)[::-1]
+    # The supported mixed forms use ASCII digit runs surrounded by Hebrew
+    # letters or punctuation. The runs move right-to-left but digits within
+    # each run must still be drawn left-to-right.
+    return _HTR_DIGIT_RUN.sub(lambda match: match[0][::-1], visual)
+
+
+def _sample_mixed_htr_token(rng, supported_chars):
+    """Return a Hebrew cue and one mixed, unspaced token using available glyphs."""
+    digits = [c for c in "0123456789" if c in supported_chars]
+    leads = [c for c in digits if c != "0"]
+    if not leads:
+        return None
+
+    def number(length):
+        return str(rng.choice(leads)) + "".join(rng.choice(digits, size=length - 1))
+
+    geresh = "׳" if "׳" in supported_chars else "'" if "'" in supported_chars else ""
+    kinds = ["section", "alphanumeric_id"]
+    if "-" in supported_chars:
+        kinds.append("hyphenated_id")
+    if geresh:
+        kinds.append("unit")
+    kind = str(rng.choice(kinds))
+    letter = str(rng.choice(list("אבגדהור")))
+    if kind == "section":
+        return "סעיף", number(int(rng.integers(1, 3))) + letter, kind
+    if kind == "unit":
+        return "אורך", number(int(rng.integers(1, 3))) + "מ" + geresh, kind
+    if kind == "hyphenated_id":
+        digits_part = number(int(rng.integers(2, 5)))
+        token = digits_part + "-" + letter if rng.random() < 0.75 else letter + "-" + digits_part
+        return "מספר", token, kind
+    return "קוד", number(2) + letter + number(1), kind
+
+
+def _is_regular_oh_handwriting_font(archive_path: str) -> bool:
+    """Distinguish regular handwriting from printed faces in the same OH archive."""
+    path = Path(archive_path)
+    writer = path.parent.name.lower()
+    name = path.stem.lower()
+    return (
+        writer.startswith("oh") and writer != "oh" and name.endswith("-regular")
+        and not any(marker in name for marker in ("dfus", "serif", "graffiti", "stam"))
+    )
+
+
+def _default_htr_spec(seed: int) -> dict:
+    """Supply an exact-text writer and body words for standalone crossout pages."""
+    hand, _ = _hebrew_font_catalog()
+    hebrew = set(_HEBREW_ALPHABET)
+    writers = {}
+    for path in hand:
+        if _is_regular_oh_handwriting_font(path) and not (_font_char_blacklist(path) & hebrew):
+            writers.setdefault(Path(path).parent.name, path)
+    if not writers:
+        raise ValueError("Hebrew handwriting fonts are required for crossout pages")
+    rng = np.random.default_rng([seed, 0xC2056])
+    font_path = str(rng.choice(list(writers.values())))
+    blacklist = _font_char_blacklist(font_path)
+    alphabet = hebrew - blacklist
+    words = [word for word in HEBREW_WORDS if set(word) <= alphabet]
+    if not words:
+        raise ValueError(f"No supported Hebrew words for {font_path}")
+
+    def sample_words(line_rng, target_chars):
+        count = max(4, int(math.ceil(target_chars / 4)) + 3)
+        return line_rng.choice(words, size=count).tolist(), "hebrew_words"
+
+    return {"font_archive_path": font_path, "sample_words_fn": sample_words, "line_spacing_range": (46, 70)}
 
 
 def _invert_elastic_points(pts: np.ndarray, dx: np.ndarray, dy: np.ndarray, H: int, W: int, n_iter: int = 4) -> np.ndarray:
@@ -826,6 +908,13 @@ def _render_htr_lines_onto_canvas(
     """Render exact-GT RTL Hebrew lines right-to-left with zero word clipping and full geometry tracking."""
     safe_x0, safe_x1 = htr_spec["safe_x_bounds"]
     sample_words_fn = htr_spec["sample_words_fn"]
+    crossout_mode = htr_spec["crossouts"]
+    crossout_rng = htr_spec["crossout_rng"]
+    dense_ink = htr_spec["crossout_dense_ink"]
+    overcrop_rng = htr_spec["overcrop_rng"]
+    overcrop_rate = htr_spec.get("overcrop_rate", 0.0)
+    mixed_token_rng = htr_spec["mixed_token_rng"]
+    mixed_token_rate = htr_spec.get("mixed_token_rate", 0.0)
     raw_htr_lines: list[dict] = []
     if safe_x1 - safe_x0 < max(80.0, line_spacing * 2.2):
         return raw_htr_lines
@@ -858,6 +947,16 @@ def _render_htr_lines_onto_canvas(
         if not cand_words:
             continue
 
+        mixed_token = None
+        if mixed_token_rng is not None and mixed_token_rng.random() < mixed_token_rate:
+            mixed_token = _sample_mixed_htr_token(mixed_token_rng, htr_spec.get("mixed_token_chars", ""))
+            if mixed_token is not None:
+                cue, token, _ = mixed_token
+                # Keep the cue next to its token and near the start, where the
+                # fitted line is least likely to drop it for lack of space.
+                offset = int(mixed_token_rng.integers(0, min(3, len(cand_words))))
+                cand_words = [*cand_words[:offset], cue, token, *cand_words[offset:]]
+
         space_mult = rng.uniform(0.30, 0.54)
         space_px = base_font_px * ss * float(space_mult)
         budget_ss = (line_right - line_left_lim) * ss
@@ -889,6 +988,18 @@ def _render_htr_lines_onto_canvas(
         gt_text = " ".join(item[0] for item in fitted)
         if len(gt_text) < 3:
             continue
+        mixed_meta = None
+        if mixed_token is not None and mixed_token[1] in gt_text.split():
+            mixed_meta = {"token": mixed_token[1], "kind": mixed_token[2]}
+
+        edit = None
+        if mixed_meta is None and crossout_mode != "off" and crossout_rng.random() < htr_spec["crossout_rate"]:
+            edit = plan_crossout(
+                crossout_rng, crossout_mode, fitted, cand_words, font, _htr_word_to_visual,
+                space_px, budget_ss, dense_ink=dense_ink,
+            )
+            if edit is not None:
+                fitted, start, stop, replacement, case = edit
 
         line_drift = 0.0 if keep_crisp else float(rng.uniform(-1.8, 1.8)) * ss
         if hang_mode:
@@ -898,6 +1009,8 @@ def _render_htr_lines_onto_canvas(
 
         # Render all words of this line into temporary buffers FIRST so any failure leaves zero orphan ink
         staged: list[tuple[Image.Image, int, int, float, float, float, float, float]] = []
+        track_glyphs = mixed_meta is None and edit is None and overcrop_rng is not None
+        glyph_points = [] if track_glyphs and overcrop_rng.random() < overcrop_rate else None
         cursor_r = line_right * ss
         ok_line = True
         for w_log, w_vis, bbox, gap_before in fitted:
@@ -927,6 +1040,16 @@ def _render_htr_lines_onto_canvas(
                 break
 
             ang = 0.0 if keep_crisp else float(rng.uniform(-3.0, 3.0))
+            px0 = int(round(wx_left_ss - w_pad))
+            py0 = int(round(wy + bbox[1] - w_pad))
+            if glyph_points is not None:
+                points = word_ink_points(
+                    font, w_vis, (w_pad - bbox[0], w_pad - bbox[1]), w_img, sw_font, ang, (px0, py0), ss,
+                )
+                if points is None:
+                    glyph_points = None
+                else:
+                    glyph_points.append(points)
             if abs(ang) > 0.4:
                 w_img = w_img.rotate(ang, resample=Image.Resampling.BILINEAR, expand=False)
             w_bb = w_img.getbbox()
@@ -934,8 +1057,6 @@ def _render_htr_lines_onto_canvas(
                 ok_line = False
                 break
 
-            px0 = int(round(wx_left_ss - w_pad))
-            py0 = int(round(wy + bbox[1] - w_pad))
             ink_x0_ss = px0 + w_bb[0]
             ink_y0_ss = py0 + w_bb[1]
             ink_x1_ss = px0 + w_bb[2]
@@ -969,6 +1090,54 @@ def _render_htr_lines_onto_canvas(
         if not ok_line or not staged:
             continue
 
+        words_lr = sorted(staged, key=lambda word: word[3])
+        x_min_l = min(word[3] for word in words_lr)
+        x_max_l = max(word[5] for word in words_lr)
+        y_min_l = min(word[4] for word in words_lr)
+        y_max_l = max(word[6] for word in words_lr)
+        if x_max_l <= x_min_l + 6.0 or y_max_l <= y_min_l + 4.0:
+            continue
+
+        artifact = None
+        extra_bounds = []
+        if edit is not None:
+            deleted_words = staged[start:stop]
+            bounds = (
+                min(word[3] for word in deleted_words), min(word[4] for word in deleted_words),
+                max(word[5] for word in deleted_words), max(word[6] for word in deleted_words),
+            )
+            replacement_bounds = None
+            if replacement:
+                replacement_bounds = draw_replacement(
+                    crossout_rng, canvas, replacement, bounds, font, _htr_word_to_visual, ss,
+                )
+            if not replacement or replacement_bounds is not None:
+                style = htr_spec["crossout_style"]
+                if style == "auto":
+                    weights = [0.42, 0.26, 0.19, 0.03, 0.10] if case == "full_line" else [0.27, 0.23, 0.12, 0.20, 0.18]
+                    if dense_ink:
+                        weights = [0.70, 0.14, 0.04, 0.02, 0.10]
+                        if case == "false_start":
+                            weights = [0.26, 0.58, 0.04, 0.02, 0.10]
+                    style = str(crossout_rng.choice(CROSSOUT_STYLES[1:], p=weights))
+                extra_bounds.append(draw_crossout(
+                    crossout_rng, canvas, bounds, deleted_words, style, htr_spec["stroke_px"], ss,
+                    heavy_ink=dense_ink, tight_gap=case == "false_start",
+                    above_bottom=replacement_bounds[3] if replacement_bounds is not None else None,
+                ))
+                if replacement_bounds is not None:
+                    extra_bounds.append(replacement_bounds)
+                words = [item[0] for item in fitted]
+                gt_text = " ".join(words[:start] + replacement.split() + words[stop:])
+                artifact = {
+                    "type": "crossout",
+                    "case": case,
+                    "style": style,
+                    "word_index": start,
+                    "deleted": " ".join(words[start:stop]),
+                    "replacement": replacement,
+                }
+
         # Paste all verified words cleanly onto canvas
         line_word_anchors: list[tuple[float, float]] = []
         for w_img, px0, py0, wx0_1x, wy0_1x, wx1_1x, wy1_1x, wy_base in staged:
@@ -985,18 +1154,14 @@ def _render_htr_lines_onto_canvas(
             line_word_anchors.append((wx0_1x, wy_base))
             line_word_anchors.append((wx1_1x, wy_base))
 
-        # Order words L->R for clean contour construction (staged[0] is rightmost, staged[-1] is leftmost)
-        words_lr = sorted(staged, key=lambda s: s[3])
-        x_min_l = min(s[3] for s in words_lr)
-        x_max_l = max(s[5] for s in words_lr)
-        y_min_l = min(s[4] for s in words_lr)
-        y_max_l = max(s[6] for s in words_lr)
-        if x_max_l <= x_min_l + 6.0 or y_max_l <= y_min_l + 4.0:
-            continue
-
         w_cx = np.array([0.5 * (s[3] + s[5]) for s in words_lr], dtype=np.float32)
         w_yb = np.array([s[7] for s in words_lr], dtype=np.float32)
-        xs = np.linspace(x_min_l, x_max_l, 16, dtype=np.float32)
+        xs = np.linspace(
+            min([x_min_l] + [box[0] for box in extra_bounds]),
+            max([x_max_l] + [box[2] for box in extra_bounds]),
+            16,
+            dtype=np.float32,
+        )
         base_ys = np.interp(xs, w_cx, w_yb).astype(np.float32)
         line_asc = max(4.0, max(s[7] - s[4] for s in words_lr) + 1.5)
         line_desc = max(2.0, max(s[6] - s[7] for s in words_lr) + 1.5)
@@ -1004,6 +1169,13 @@ def _render_htr_lines_onto_canvas(
         top_pts = np.stack([xs, base_ys - line_asc], axis=-1).astype(np.float32)
         base_pts = np.stack([xs, base_ys], axis=-1).astype(np.float32)
         bot_pts = np.stack([xs, base_ys + line_desc], axis=-1).astype(np.float32)
+        for left, top, right, bottom in extra_bounds:
+            # Widen the local crop band on both sides of the edit so interpolation
+            # between contour samples also includes the ends of the added ink.
+            lo = max(0, int(np.searchsorted(xs, left, side="right")) - 1)
+            hi = min(len(xs), int(np.searchsorted(xs, right)) + 1)
+            top_pts[lo:hi, 1] = np.minimum(top_pts[lo:hi, 1], top - 2)
+            bot_pts[lo:hi, 1] = np.maximum(bot_pts[lo:hi, 1], bottom + 2)
         # Leftmost word center (last logical word) and rightmost word center (first logical word)
         lw = words_lr[0]
         rw = words_lr[-1]
@@ -1026,6 +1198,9 @@ def _render_htr_lines_onto_canvas(
                 "flat_y": float(np.median(base_ys)),
                 "font_px": int(base_font_px),
                 "line_spacing_px": float(line_spacing),
+                **({"mixed_token": mixed_meta} if mixed_meta else {}),
+                **({"glyph_points": np.concatenate(glyph_points)} if glyph_points else {}),
+                **({"artifact": artifact} if artifact is not None else {}),
             }
         )
         if baselines_out is not None and len(line_word_anchors) >= 2:
@@ -1648,6 +1823,11 @@ def _draw_font_foreground(
                 entry["base_pts"] = _invert_elastic_points(entry["base_pts"], dx, dy, H, W, n_iter=4)
                 entry["bot_pts"] = _invert_elastic_points(entry["bot_pts"], dx, dy, H, W, n_iter=4)
                 entry["end_pts"] = _invert_elastic_points(entry["end_pts"], dx, dy, H, W, n_iter=4)
+                if "glyph_points" in entry:
+                    glyphs = entry["glyph_points"]
+                    entry["glyph_points"] = _invert_elastic_points(
+                        glyphs.reshape(-1, 2), dx, dy, H, W, n_iter=4,
+                    ).reshape(glyphs.shape)
 
     if baselines_out is not None:
         baselines_out.extend(raw_font_lines)
@@ -5072,6 +5252,9 @@ def _finalize_htr_lines(
                 "angle_deg": round(float(angle_deg), 2),
                 "font_px": int(item.get("font_px", 0)),
                 "line_spacing_px": round(float(item.get("line_spacing_px", 0.0)), 1),
+                **({"mixed_token": item["mixed_token"]} if "mixed_token" in item else {}),
+                **({"glyph_points": item["glyph_points"]} if "glyph_points" in item else {}),
+                **({"artifact": item["artifact"]} if "artifact" in item else {}),
                 "_sort_y": float(np.median(base_pts[:, 1])),
             }
         )
@@ -5318,7 +5501,7 @@ def _render_scene(
             "layout" if cfg.layout != "off" else composition_resolved,
             tight_edge=cfg.hard_shadows,
             line_spacing=line_spacing,
-            clean_lines=cfg.return_baselines,
+            clean_lines=cfg.return_baselines or cfg.crossouts != "off",
         )
     else:
         active_line_ys, region_keep_mask, fill_mode = line_ys, None, "patch"
@@ -5434,7 +5617,18 @@ def _render_scene(
             cols_h = np.nonzero((region_keep_mask > 0.5).any(axis=0))[0]
             hx0 = max(hx0, float(cols_h[0]) + 10.0)
             hx1 = min(hx1, float(cols_h[-1]) - 10.0)
-        htr_spec_eff = {**htr_spec, "safe_x_bounds": (hx0, hx1)}
+        htr_spec_eff = {
+            **htr_spec,
+            "safe_x_bounds": (hx0, hx1),
+            "crossouts": cfg.crossouts,
+            "crossout_style": cfg.crossout_style,
+            "crossout_rate": cfg.crossout_rate,
+            "crossout_rng": np.random.default_rng([cfg.seed, 0xC2055]) if cfg.crossouts != "off" else None,
+            "crossout_dense_ink": scale_resolved == "thick" or degrade_resolved == "heavy",
+            "overcrop_rng": np.random.default_rng([cfg.seed, 0xC20F]) if htr_spec.get("overcrop_rate") else None,
+            "mixed_token_rng": np.random.default_rng([cfg.seed, 0xB1D1]) if htr_spec.get("mixed_token_rate") else None,
+            "stroke_px": stroke_px,
+        }
     source_desc = domain_resolved
     alpha_ink2 = np.zeros((H, W), dtype=np.float32)
     if domain_resolved == "pure_negative":
@@ -5549,6 +5743,8 @@ def _render_scene(
             if region_keep_mask[min(H - 1, max(0, (wb[1] + wb[3]) // 2)), min(W - 1, max(0, (wb[0] + wb[2]) // 2))] > 0.5
         ]
 
+    if cfg.crossouts != "off":
+        ann_resolved = "off"
     if domain_resolved not in ("pure_negative", "math_notes") and ann_resolved == "on":
         alpha_ink, alpha_ink2 = _add_messy_annotations(
             rng,
@@ -5887,7 +6083,11 @@ def _render_scene(
                 - np.array([float(pad), float(pad)], dtype=np.float32)
                 for ln in flat_htr_lines
             ]
-            htr_arr = np.concatenate(htr_chunks, axis=0).astype(np.float32)
+            htr_glyph_chunks = [
+                ln["glyph_points"].reshape(-1, 2) - np.float32(pad)
+                for ln in flat_htr_lines if "glyph_points" in ln
+            ]
+            htr_arr = np.concatenate(htr_chunks + htr_glyph_chunks, axis=0).astype(np.float32)
             p3d_pts_combined = (
                 np.concatenate([p3d_char_in, htr_arr], axis=0) if p3d_char_in is not None else htr_arr
             )
@@ -5922,16 +6122,25 @@ def _render_scene(
                 if bool(vis_c[idx_c]):
                     warped_char_pts.append((float(proj_c[idx_c, 0]), float(proj_c[idx_c, 1]), p3d_char_ids[idx_c]))
         if flat_htr_lines and proj_c is not None and vis_c is not None:
-            h_proj = proj_c[n_char_p3d:].reshape(len(flat_htr_lines), 50, 2)
-            h_vis = vis_c[n_char_p3d:].reshape(len(flat_htr_lines), 50)
+            glyph_offset = n_char_p3d + 50 * len(flat_htr_lines)
+            h_proj = proj_c[n_char_p3d:glyph_offset].reshape(len(flat_htr_lines), 50, 2)
+            h_vis = vis_c[n_char_p3d:glyph_offset].reshape(len(flat_htr_lines), 50)
             for idx_h, ln in enumerate(flat_htr_lines):
+                glyphs = ln.get("glyph_points")
+                glyph_end = glyph_offset + (glyphs.size // 2 if glyphs is not None else 0)
                 if bool(h_vis[idx_h].all()):
                     entry = dict(ln)
                     entry["top_pts"] = h_proj[idx_h, 0:16]
                     entry["base_pts"] = h_proj[idx_h, 16:32]
                     entry["bot_pts"] = h_proj[idx_h, 32:48]
                     entry["end_pts"] = h_proj[idx_h, 48:50]
+                    if glyphs is not None:
+                        if bool(vis_c[glyph_offset:glyph_end].all()):
+                            entry["glyph_points"] = proj_c[glyph_offset:glyph_end].reshape(glyphs.shape)
+                        else:
+                            entry.pop("glyph_points")
                     warped_htr_lines.append(entry)
+                glyph_offset = glyph_end
 
         if clutter_resolved in ("finger_shadow", "all_clutter"):
             R_crop, alpha_gt, distractor_gt, fmask = _apply_finger_occluder(
@@ -6042,6 +6251,10 @@ def _render_scene(
                     entry["base_pts"] = mapped_h[idx_h, 16:32]
                     entry["bot_pts"] = mapped_h[idx_h, 32:48]
                     entry["end_pts"] = mapped_h[idx_h, 48:50]
+                    if "glyph_points" in entry:
+                        glyphs = entry["glyph_points"]
+                        mapped_glyphs = _map_points_through_2d_warp(glyphs.reshape(-1, 2), H, W, wparams)
+                        entry["glyph_points"] = mapped_glyphs.reshape(glyphs.shape) - np.float32(pad)
                     warped_htr_lines.append(entry)
             if cfg.return_char_map and raw_char_pts:
                 pts_keep = []
@@ -6173,6 +6386,12 @@ def _render_scene(
         )
         result["htr_lines"] = htr_final
         result["resolved"]["num_htr_lines"] = len(htr_final)
+        if cfg.crossouts != "off" or htr_spec.get("overcrop_rate") or htr_spec.get("mixed_token_rate"):
+            # An incomplete set of verified rows isn't suitable as a whole-page label.
+            result["transcript"] = (
+                "\n".join(line["text"] for line in htr_final if line["text"])
+                if htr_final and len(htr_final) == len(raw_htr_lines) else None
+            )
     return result
 
 
@@ -6419,8 +6638,17 @@ def generate_full_page(
     cfg = (config or SynthConfig(composition="auto")).validate()
     rng = np.random.default_rng(cfg.seed)
 
+    if cfg.crossouts != "off":
+        if (cfg.domain != "hebrew_hand" or cfg.layout != "off" or cfg.marginalia != "off"
+                or cfg.composition in ("two_page_spread", "digital_screen")):
+            raise ValueError("Crossouts require single-page Hebrew handwriting without structured layout or marginalia")
+        if htr_spec is None:
+            htr_spec = _default_htr_spec(cfg.seed)
+        elif not _is_regular_oh_handwriting_font(htr_spec["font_archive_path"]):
+            raise ValueError("Crossouts require a regular OH Hebrew handwriting face")
+
     if cfg.composition in ("auto", "patch"):
-        comp_resolved = str(
+        comp_resolved = "full_dense" if cfg.crossouts != "off" else str(
             rng.choice(
                 ["page_on_surround", "sparse_partial", "full_dense", "two_page_spread", "digital_screen"],
                 p=[0.30, 0.20, 0.30, 0.12, 0.08],
@@ -6622,6 +6850,8 @@ def generate_patch(config: SynthConfig | None = None) -> dict:
     """
     cfg = (config or SynthConfig()).validate()
     if cfg.composition == "patch":
+        if cfg.crossouts != "off":
+            raise ValueError("Crossouts are rendered on full Hebrew pages; use generate_full_page")
         rng = np.random.default_rng(cfg.seed)
         res = _render_scene(cfg, rng, vis_h=cfg.size, vis_w=cfg.size, composition_resolved="patch")
         res.pop("page_mask", None)

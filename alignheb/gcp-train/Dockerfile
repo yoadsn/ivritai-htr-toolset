@@ -6,7 +6,7 @@ COPY alignheb/jepa_long_train.py alignheb/jepa_long_data.py alignheb/jepa_scale_
     alignheb/jepa_scale_data.py alignheb/jepa_v3_train.py alignheb/jepa_v3.py \
     alignheb/jepa_v3_data.py alignheb/jepa_v2.py alignheb/jepa_v2_data.py \
     alignheb/jepa_v2_cache.py alignheb/control.py alignheb/fonts.py /app/alignheb/
-COPY document_synth/__init__.py document_synth/synth.py document_synth/page3d.py document_synth/hebrew_words.txt document_synth/english_words.txt /app/document_synth/
+COPY document_synth/__init__.py document_synth/synth.py document_synth/crossouts.py document_synth/overcrops.py document_synth/page3d.py document_synth/hebrew_words.txt document_synth/english_words.txt /app/document_synth/
 COPY hebrew-fonts.zip /app/hebrew-fonts.zip
 COPY alignheb/gcp-train/entrypoint.py /app/entrypoint.py
 ENV PYTHONPATH=/app PYTHONUNBUFFERED=1
