@@ -9,8 +9,9 @@ RUN pip install --no-cache-dir \
 WORKDIR /app
 # Keep large static assets in cached layers when only Python changes.
 COPY data /app/data
-COPY hebrew-fonts.zip 0_p1.jpg /app/
-COPY ink_sep/in_the_wild/01_332e3642_2_p1.jpg \
+COPY hebrew-fonts.zip /app/
+COPY ink_sep/in_the_wild/0_p1.jpg \
+     ink_sep/in_the_wild/01_332e3642_2_p1.jpg \
      ink_sep/in_the_wild/06_13f89fff_0_p7.jpg \
      ink_sep/in_the_wild/04_8aab8bd3_3_p1.jpg \
      /app/ink_sep/in_the_wild/

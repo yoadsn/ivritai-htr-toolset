@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AlignHeb · Synthetic Strip Lab</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f2ec;color:#1e2a24;font:14px/1.45 system-ui,sans-serif}main{max-width:1600px;margin:auto;padding:16px}h1{font:600 24px Georgia;margin:0}h2{font-size:16px;margin:0 0 8px}.muted{font-size:12px;color:#617067}.panel{background:#fcfbf8;border:1px solid #dcdad0;border-radius:10px;padding:14px;margin:12px 0}.row{display:flex;gap:10px;flex-wrap:wrap;align-items:end}label{display:grid;gap:4px;font-size:12px;color:#52655a}input,select,button,textarea{font:inherit;border:1px solid #cbd4ce;border-radius:6px;padding:6px;background:white;color:#1e2a24}textarea{width:100%;resize:vertical;min-height:65px;direction:rtl}button{cursor:pointer}button.primary{background:#146b56;color:white;border-color:#146b56}button:disabled{opacity:.5;cursor:wait}.columns{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:800px){.columns{grid-template-columns:1fr}}.controls{display:grid;grid-template-columns:1fr 1fr;gap:8px}.controls input{width:100%}.control-label{display:flex;justify-content:space-between}.scroll{overflow:auto;border:1px solid #dcdad0;background:white;padding:8px;margin:6px 0}.strip{position:relative;width:max-content;line-height:0}.strip img{max-width:none}.strip svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}.strip polygon{fill:#ef444433;stroke:#e11d48;stroke-width:1;vector-effect:non-scaling-stroke}.words{display:flex;gap:4px;flex-wrap:wrap;max-height:120px;overflow:auto}.words button.selected{background:#146b56;color:white}.status{white-space:pre-wrap}.error{color:#b8332a}.view-title{display:flex;align-items:center;justify-content:space-between;gap:6px}.view-title a,a{color:#146b56}.measure{position:fixed;left:-100000px;top:0;white-space:pre;direction:rtl;line-height:1;display:inline-block;unicode-bidi:normal}
+</style></head><body><main>
+<h1>AlignHeb · Synthetic Strip Lab</h1>
+<p class="muted">2 · Render one transcript in two handwriting styles. Click a word or a strip highlight to inspect corresponding positions.</p>
+<section class="panel">
+<label for="text">Transcript (preserved as entered; line breaks and tabs render as spaces)</label><textarea id="text" dir="auto">שלום עולם זהו כתב יד בעברית עם מילים לדוגמה 123 ABC בדיקה נוספת</textarea>
+<div class="row"><label>Seed<input type="number" id="seed" value="42" min="0" max="4294967295"></label><label>Total height (px)<input type="number" id="height" value="32" min="25" max="96"></label><label>Zoom<select id="zoom"><option value="1">100%</option><option value="2" selected>200%</option><option value="4">400%</option><option value="6">600%</option></select></label><button id="render" class="primary">Render pair</button><button id="resample">Resample seed</button><button id="reset">Reset augmentations</button><a id="metadata" download="alignheb-synthetic-metadata.json">Download settings + geometry</a></div>
+<p class="muted">Same seed and settings reproduce the same pair in the same browser. Baseline and augmented strips share font, transcript and height; each view has independent augmentation settings. Horizontal scrolling starts at the RTL edge.</p>
+<div id="status" class="status" role="status"></div></section>
+<div class="columns" id="settings"></div>
+<section class="panel"><h2>Word correspondence</h2><p class="muted">Select a logical word. Boxes show its layout advance, not a segmentation mask; blank or clipped ink can still be inside a box.</p><div id="words" class="words"></div><p id="wordinfo" class="muted"></p></section>
+<div class="columns" id="views"></div>
+<section class="panel muted">Text layout and shaping are provided by your browser. Metadata offsets are half-open UTF-16 offsets into the original text; grapheme ranges come from <code>Intl.Segmenter</code>. Word polygons follow the global warp, not individual glyph outlines. Whole-font holdout is required for evaluation. This lab does not generate transcript errors.</section>
+<span id="measure" class="measure"></span>
+</main><script>
+'use strict';
+const $=id=>document.getElementById(id);
+const defaults={geometry:0,spacing:0,ink:0,artifacts:0};
+let fonts=[], result=null, selected=0, cachedFonts={};
+const labels={geometry:'Geometry',spacing:'Spacing',ink:'Ink',artifacts:'Extraction artifacts'};
+function node(tag,attrs={},text){let n=document.createElement(tag);for(let [k,v] of Object.entries(attrs)){if(k==='class')n.className=v;else n.setAttribute(k,v)}if(text!==undefined)n.textContent=text;return n}
+function setup(){
+ for(const [i,name] of ['A','B'].entries()){
+  let panel=node('section',{class:'panel'});panel.append(node('h2',{},`View ${name} · handwriting & augmentation`));
+  let lab=node('label',{},'Handwriting font');let sel=node('select',{id:`font${i}`});lab.append(sel);panel.append(lab);
+  let controls=node('div',{class:'controls'});for(const [key,label] of Object.entries(labels)){
+   let l=node('label');let header=node('span',{class:'control-label'});header.append(node('span',{},label),node('output',{id:`${key}${i}value`},'0%'));l.append(header);
+   let input=node('input',{type:'range',id:`${key}${i}`,'aria-label':`View ${name} ${label}`,min:'0',max:'100',value:'0',step:'1'});input.oninput=()=>{$(`${key}${i}value`).textContent=input.value+'%'};l.append(input);controls.append(l)}
+  panel.append(controls);$('settings').append(panel);
+  let view=node('section',{class:'panel'});view.append(node('h2',{},`View ${name}`));
+  for(const kind of ['baseline','augmented']){let title=node('div',{class:'view-title'});title.append(node('strong',{},kind==='baseline'?'Baseline':'Augmented'));let link=node('a',{id:`download-${i}-${kind}`,download:`alignheb-${name}-${kind}.png`},'Download PNG');title.append(link);view.append(title);let sc=node('div',{class:'scroll',dir:'rtl'});sc.append(node('div',{class:'strip',id:`strip-${i}-${kind}`}));view.append(sc)}
+  view.append(node('p',{class:'muted',id:`description${i}`}));$('views').append(view)
+ }
+}
+function rng(seed){let s=seed>>>0;return()=>{s=(s+0x6D2B79F5)>>>0;let t=Math.imul(s^(s>>>15),1|s);t^=t+Math.imul(t^(t>>>7),61|t);return((t^(t>>>14))>>>0)/4294967296}}
+function seedFor(seed,view,stream){return (seed ^ Math.imul(view+1,0x9e3779b1) ^ Math.imul(stream+1,0x85ebca6b))>>>0}
+function settings(i){let o={font:$(`font${i}`).value};for(const k of Object.keys(defaults))o[k]=+$(`${k}${i}`).value/100;return o}
+async function loadFont(id){
+ if(cachedFonts[id])return cachedFonts[id];
+ let [response,infoResponse]=await Promise.all([fetch('/api/alignheb/font?id='+encodeURIComponent(id)),fetch('/api/alignheb/font-info?id='+encodeURIComponent(id))]);if(!response.ok||!infoResponse.ok)throw Error('Could not load handwriting font '+id);
+ let face=new FontFace('alignheb-font-'+id,await response.arrayBuffer());await face.load();document.fonts.add(face);let info=await infoResponse.json();info.coverage=new Set(info.codepoints);delete info.codepoints;cachedFonts[id]={family:face.family,info};return cachedFonts[id]
+}
+function rectsFor(textNode,start,end,origin){let range=document.createRange();range.setStart(textNode,start);range.setEnd(textNode,end);return [...range.getClientRects()].filter(r=>r.width>.001).map(r=>({x0:r.left-origin,x1:r.right-origin}))}
+function layout(text,font,height){
+ let normalized=text.replace(/[\r\n\t]/g,' '), size=height*.72, el=$('measure');
+ el.style.font=`${size}px "${font}"`;el.textContent=normalized||' ';let r=el.getBoundingClientRect(),width=Math.max(1,Math.ceil(r.width)+4),origin=r.left-2;
+ let words=[];for(const m of normalized.matchAll(/\S+/gu))words.push({id:words.length,text:text.slice(m.index,m.index+m[0].length),start:m.index,end:m.index+m[0].length,rects:rectsFor(el.firstChild,m.index,m.index+m[0].length,origin)});
+ let clusters=[];if(Intl.Segmenter){let segmenter=new Intl.Segmenter('he',{granularity:'grapheme'});for(const c of segmenter.segment(normalized)){clusters.push({text:text.slice(c.index,c.index+c.segment.length),start:c.index,end:c.index+c.segment.length,rects:rectsFor(el.firstChild,c.index,c.index+c.segment.length,origin)})}}
+ let canvas=document.createElement('canvas');canvas.width=width;canvas.height=height;let ctx=canvas.getContext('2d');ctx.fillStyle='white';ctx.fillRect(0,0,width,height);ctx.fillStyle='black';ctx.font=`${size}px "${font}"`;ctx.direction='rtl';ctx.textAlign='right';ctx.textBaseline='alphabetic';ctx.fillText(normalized,width-2,height*.75);
+ return {canvas,words,clusters,normalized,font_size:size,base_y:height*.75};
+}
+// Stretch only whitespace between visual word extents. The monotone mapping is
+// also used for every word and grapheme range, including bidi fragments.
+function spacingMap(width,words,factor){
+ let boxes=words.flatMap(w=>w.rects).sort((a,b)=>a.x0-b.x0),gaps=[],right=0;
+ for(const b of boxes){if(b.x0-right>0.5)gaps.push([right,b.x0]);right=Math.max(right,b.x1)}
+ gaps=gaps.filter(g=>g[0]>0&&g[1]<width);
+ function map(x){let shift=0;for(const [a,b] of gaps){if(x<=a)break;shift+=(Math.min(x,b)-a)*(factor-1);if(x<b)break}return x+shift}
+ return {map,gaps,width:map(width)}
+}
+function augment(base,words,clusters,opts,seed,view,baseline){
+ let height=base.height,g=rng(seedFor(seed,view,0)),sp=rng(seedFor(seed,view,1)),ir=rng(seedFor(seed,view,2)),ar=rng(seedFor(seed,view,3));
+ let amount=baseline?0:opts.geometry,spacing=baseline?0:opts.spacing,ink=baseline?0:opts.ink,art=baseline?0:opts.artifacts;
+ let sx=1+amount*(g()-.5)*.42,shear=amount*(g()-.5)*.38,amp=amount*g()*2.2,period=50+g()*100,phase=g()*Math.PI*2;
+ let factor=1+spacing*(sp()-.5)*1.2;let sm=spacingMap(base.width,words,factor);
+ let margin=Math.ceil(Math.abs(shear)*height)+2,width=Math.max(1,Math.ceil(sm.width*sx+2*margin));
+ if(width>32000)throw Error('Strip is too wide; shorten the transcript or reduce the height.');
+ const wave=x=>amp*Math.sin(x/period*2*Math.PI+phase);
+ function point(x,y){let z=sm.map(x);return [margin+sx*z+shear*(height-y),y+wave(z)]}
+ let canvas=document.createElement('canvas');canvas.width=width;canvas.height=height;let ctx=canvas.getContext('2d');ctx.fillStyle='white';ctx.fillRect(0,0,width,height);
+ // Warp narrow vertical slices. Source x never reverses, so glyphs are not mirrored.
+ for(let x=0;x<base.width;x++){let a=sm.map(x),b=sm.map(x+1);ctx.save();ctx.setTransform(sx*(b-a),0,-shear,1,margin+sx*a+shear*height,wave(a));ctx.drawImage(base,x,0,1,height,0,0,1,height);ctx.restore()}
+ if(ink>0){let img=ctx.getImageData(0,0,width,height),src=new Uint8ClampedArray(img.data),thicken=ir()>.5,fade=1-ink*(.08+ir()*.48);
+  for(let y=0;y<height;y++)for(let x=0;x<width;x++){let idx=(y*width+x)*4,v=src[idx];if(ink>.25&&ir()<ink*.45){let dx=x+1<width?idx+4:idx;v=thicken?Math.min(v,src[dx]):Math.max(v,src[dx])}let darkness=(255-v)*fade;if(ir()<ink*.005)darkness=Math.min(255,darkness+ir()*70);let value=Math.max(0,Math.min(255,255-darkness));img.data[idx]=img.data[idx+1]=img.data[idx+2]=value}ctx.putImageData(img,0,0)}
+ let artifacts=[];if(art>0){if(ar()<art*.8){let y=Math.floor(ar()*height),shade=Math.floor(190+ar()*45);ctx.fillStyle=`rgb(${shade},${shade},${shade})`;ctx.fillRect(0,y,width,1);artifacts.push({type:'ruling',y})}for(let n=0;n<Math.floor(art*12);n++){let x=Math.floor(ar()*width),y=Math.floor(ar()*height);ctx.fillStyle=`rgba(70,70,70,${.2+ar()*.4})`;ctx.fillRect(x,y,1+Math.floor(ar()*3),1);artifacts.push({type:'stray',x,y})}if(ar()<art*.65){let y=ar()<.5?0:height-1;ctx.fillStyle='white';ctx.fillRect(0,y,width,1);artifacts.push({type:'edge_clip',y})}}
+ function transform(items){return items.map(item=>({...item,rects:undefined,source_intervals:item.rects,advance_px:item.rects.reduce((n,r)=>n+r.x1-r.x0,0),polygons:item.rects.map(rect=>{let p=[];for(let n=0;n<=8;n++)p.push(point(rect.x0+(rect.x1-rect.x0)*n/8,0));for(let n=8;n>=0;n--)p.push(point(rect.x0+(rect.x1-rect.x0)*n/8,height));return p.map(([x,y])=>[+x.toFixed(3),+y.toFixed(3)])})}))}
+ return {url:canvas.toDataURL('image/png'),width,height,words:transform(words),clusters:transform(clusters),transform:{width_scale:sx,shear,baseline_amplitude:amp,baseline_period:period,baseline_phase:phase,spacing_factor:factor,spacing_gaps:sm.gaps,margin,artifacts,ink_intensity:ink},image:canvas}
+}
+function display(){
+ if(!result)return;let z=+$('zoom').value;$('words').replaceChildren();for(let w of result.words){let b=node('button',{class:w.id===selected?'selected':'',type:'button'},w.text);b.onclick=()=>{selected=w.id;display()};$('words').append(b)}
+ let word=result.words[selected];$('wordinfo').textContent=word?`Word ${selected+1} · UTF-16 offsets [${word.start}, ${word.end}) · ${word.text}`:'No words';
+ for(let i=0;i<2;i++)for(const kind of ['baseline','augmented']){let d=result.views[i][kind],container=$(`strip-${i}-${kind}`);container.replaceChildren();let img=node('img',{src:d.url,alt:`View ${i?'B':'A'} ${kind} strip`,width:d.width*z,height:d.height*z});container.append(img);
+  let svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox',`0 0 ${d.width} ${d.height}`);svg.setAttribute('preserveAspectRatio','none');
+  for(const w of d.words)for(const poly of w.polygons){let p=document.createElementNS('http://www.w3.org/2000/svg','polygon');p.setAttribute('points',poly.map(x=>x.join(',')).join(' '));p.setAttribute('fill',w.id===selected?'#ef444433':'transparent');p.style.fill=w.id===selected?'#ef444433':'transparent';p.style.stroke=w.id===selected?'#e11d48':'transparent';p.style.cursor='pointer';p.onclick=()=>{selected=w.id;display()};svg.append(p)}container.append(svg);
+  $(`download-${i}-${kind}`).href=d.url}
+ let meta={schema:'alignheb-synthetic/1',text:result.text,rendered_text:result.rendered_text,normalization:'CR, LF and tab replaced individually with spaces; UTF-16 offsets unchanged',offset_unit:'UTF-16',base_direction:'rtl',browser:navigator.userAgent,seed:result.seed,height:result.height,words:result.words,views:result.views.map(v=>({font:v.font,settings:v.settings,rendering:{font_size_px:v.base.font_size,baseline_y_px:v.base.base_y,source_width_px:v.base.canvas.width},baseline:{width:v.baseline.width,height:v.baseline.height,words:v.baseline.words,clusters:v.baseline.clusters,transform:v.baseline.transform},augmented:{width:v.augmented.width,height:v.augmented.height,words:v.augmented.words,clusters:v.augmented.clusters,transform:v.augmented.transform}}))};
+ $('metadata').href='data:application/json;charset=utf-8,'+encodeURIComponent(JSON.stringify(meta,null,2));
+}
+async function render(){
+ try{$('render').disabled=true;$('status').className='status';$('status').textContent='Rendering…';let text=$('text').value;if(!text.trim())throw Error('Enter a transcript.');if(text.length>1200)throw Error('Limit the transcript to 1,200 UTF-16 units.');if(!Intl.Segmenter)throw Error('This browser does not support Intl.Segmenter; use a recent browser.');
+  let height=Math.round(+$('height').value),seed=+$('seed').value;if(!Number.isInteger(height)||height<25||height>96)throw Error('Height must be 25–96 px.');if(!Number.isInteger(seed)||seed<0||seed>4294967295)throw Error('Seed must be an integer between 0 and 4294967295.');
+  let views=[];for(let i=0;i<2;i++){let opt=settings(i),loaded=await loadFont(opt.font),base=layout(text,loaded.family,height);let baseline=augment(base.canvas,base.words,base.clusters,opt,seed,i,true),augmented=augment(base.canvas,base.words,base.clusters,opt,seed,i,false);let missing=[...new Set([...text].filter(c=>!/\s/u.test(c)&&!loaded.info.coverage.has(c.codePointAt(0))))],blacklisted=[...new Set([...text].filter(c=>loaded.info.blacklist.includes(c)))];let font={...fonts.find(f=>f.id===opt.font),archive_path:loaded.info.archive_path,sha256:loaded.info.sha256,missing,blacklisted};views.push({font,settings:opt,baseline,augmented,base});$(`description${i}`).textContent=`${font.label} · baseline ${baseline.width} × ${height}px · augmented ${augmented.width} × ${height}px${missing.length?' · Missing glyphs (browser may use a fallback font): '+missing.join(' '):''}${blacklisted.length?' · Known problematic glyphs: '+blacklisted.join(' '):''}`}
+  result={text,rendered_text:views[0].base.normalized,seed,height,words:views[0].base.words.map(({id,text,start,end})=>({id,text,start,end})),views};selected=Math.min(selected,Math.max(0,result.words.length-1));display();$('status').textContent=`Rendered ${result.words.length} words · seed ${seed}. Select a word to compare.`;
+ }catch(e){$('status').className='status error';$('status').textContent=e.message}finally{$('render').disabled=false}
+}
+$('render').onclick=render;$('resample').onclick=()=>{$('seed').value=(+$('seed').value+1)>>>0;render()};$('reset').onclick=()=>{for(let i=0;i<2;i++)for(const k of Object.keys(defaults)){$(`${k}${i}`).value=0;$(`${k}${i}value`).textContent='0%'}render()};$('zoom').onchange=display;
+setup();
+(async()=>{try{let r=await fetch('/api/alignheb/fonts'),d=await r.json();if(!r.ok)throw Error(d.error);fonts=d.fonts;if(!fonts.length)throw Error('No Hebrew handwriting fonts found in hebrew-fonts.zip.');for(let i=0;i<2;i++){let select=$(`font${i}`);for(const f of fonts)select.append(node('option',{value:f.id},`${f.label} [${f.id}]`));let preferred=fonts.find(f=>f.label.toLowerCase().includes(i?'ohadirmesika':'uribaror'));select.value=preferred?preferred.id:fonts[Math.min(i,fonts.length-1)].id}await render()}catch(e){$('status').className='status error';$('status').textContent=e.message}})();
+</script></body></html>

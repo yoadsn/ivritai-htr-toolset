@@ -5,7 +5,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/config.sh"
 export CLOUDSDK_CORE_ACCOUNT="$ACCOUNT"
 GIT_SHA="$(git rev-parse HEAD)"
 # Only claim a revision when all image inputs match HEAD.
-if [[ -n "$(git status --porcelain -- ink_sep document_synth data hebrew-fonts.zip 0_p1.jpg inksep/gcp-train/Dockerfile inksep/gcp-train/entrypoint.py inksep/gcp-train/entrypoint_config.py)" ]]; then
+if [[ -n "$(git status --porcelain -- ink_sep document_synth data hebrew-fonts.zip inksep/gcp-train/Dockerfile inksep/gcp-train/entrypoint.py inksep/gcp-train/entrypoint_config.py)" ]]; then
   echo "Refusing to deploy: image inputs differ from committed HEAD." >&2
   exit 1
 fi

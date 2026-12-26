@@ -7,7 +7,7 @@ export CLOUDSDK_CORE_ACCOUNT="$ACCOUNT"
 GIT_SHA="$(git rev-parse HEAD)"
 
 # Only claim a revision when all image inputs match committed HEAD.
-if [[ -n "$(git status --porcelain -- orli_ft document_synth data hebrew-fonts.zip 0_p1.jpg orli/gcp-train/Dockerfile orli/gcp-train/Dockerfile.dockerignore orli/gcp-train/entrypoint.py orli/gcp-train/entrypoint_config.py)" ]]; then
+if [[ -n "$(git status --porcelain -- orli_ft document_synth data hebrew-fonts.zip ink_sep/in_the_wild orli/gcp-train/Dockerfile orli/gcp-train/Dockerfile.dockerignore orli/gcp-train/entrypoint.py orli/gcp-train/entrypoint_config.py)" ]]; then
   echo "Refusing to deploy: ORLI training image inputs differ from committed HEAD." >&2
   exit 1
 fi

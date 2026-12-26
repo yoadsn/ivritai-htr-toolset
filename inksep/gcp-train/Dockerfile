@@ -5,7 +5,7 @@ ENV TORCH_HOME=/opt/torch
 RUN python -c "import torchvision; from torchvision.models import convnext_tiny, ConvNeXt_Tiny_Weights; convnext_tiny(weights=ConvNeXt_Tiny_Weights.IMAGENET1K_V1)"
 WORKDIR /app
 COPY data /app/data
-COPY hebrew-fonts.zip 0_p1.jpg /app/
+COPY hebrew-fonts.zip /app/
 COPY document_synth /app/document_synth
 COPY ink_sep/in_the_wild /app/ink_sep/in_the_wild
 COPY ink_sep/runs/20261209_stage1_v1_ink_region_convnext/checkpoints/best.pt /app/ink_sep/runs/20261209_stage1_v1_ink_region_convnext/checkpoints/best.pt

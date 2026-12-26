@@ -30,6 +30,26 @@ def _require_asset_manifest(test: unittest.TestCase, directory: Path) -> list[di
 
 
 class SynthTests(unittest.TestCase):
+    def test_real_baseline_and_wild_directory_are_discovered_without_duplicates(self):
+        import document_synth.synth as synth
+
+        with tempfile.TemporaryDirectory() as temp:
+            wild = Path(temp)
+            baseline = wild / "0_p1.jpg"
+            extra = wild / "new_example.png"
+            baseline.touch()
+            extra.touch()
+            (wild / "manifest.json").write_text(json.dumps({"samples": [
+                {"id": "baseline", "filename": baseline.name},
+            ]}), encoding="utf-8")
+            with patch.object(synth, "REAL_PAGE", baseline):
+                wild_samples = synth.list_in_the_wild_samples(wild)
+                sources = synth.list_real_sources(wild)
+
+            self.assertEqual([item["filename"] for item in wild_samples], [extra.name])
+            self.assertEqual([item["filename"] for item in sources], [baseline.name, extra.name])
+            self.assertEqual(sources[0]["id"], "0_p1")
+
     def test_photo_texture_split_and_determinism(self):
         from document_synth.synth import TEXTURE_DIR
         _require_asset_manifest(self, TEXTURE_DIR)

@@ -1522,8 +1522,63 @@ def describe_orient_heb_architecture(input_h: int = 768, input_w: int = 768) -> 
     }
 
 
+def describe_alignheb_architecture(input_w: int = 160) -> dict:
+    """Describe the implemented paired encoder for a 32px-high input strip."""
+    from alignheb.encoder import Encoder
+
+    model = Encoder()
+    w = max(4, min(1600, int(input_w)))
+    w2, w4 = (w + 1) // 2, (w + 3) // 4
+    total = sum(p.numel() for p in model.parameters())
+    specs = [
+        ("ah_input", "Input strip", "Input", f"[B, 1, 32, {w}]", f"[B, 1, 32, {w}]", 0,
+         "A single grayscale ink strip; both views use exactly the same encoder weights.",
+         ["Training: 160×32 synthetic ink, 32 pairs per batch", "Inference: tight ink normalized to 24px height, padded to 32px"], "Preserve horizontal sequence and local strokes."),
+        ("ah_first", "Conv blocks 1–2", "Encoder", f"[B, 1, 32, {w}]", f"[B, 32, 8, {w4}]", 7240,
+         "Extract stroke features and reduce both spatial axes by 4.",
+         [f"3×3 Conv 1→24, stride 2 → [B, 24, 16, {w2}]", f"3×3 Conv 24→32, stride 2 → [B, 32, 8, {w4}]", "Each convolution: no bias, BatchNorm2d and ReLU"], "Four-pixel horizontal stride retains localization."),
+        ("ah_middle", "Conv blocks 3–4", "Encoder", f"[B, 32, 8, {w4}]", f"[B, 64, 2, {w4}]", 41696,
+         "Combine local strokes while compressing height only.",
+         ["3×3 Conv 32→48 and 48→64, each stride (2, 1)", "Each convolution: BatchNorm2d and ReLU"], "Keep the horizontal stride at 4 pixels."),
+        ("ah_last", "Conv blocks 5–6", "Encoder", f"[B, 64, 2, {w4}]", f"[B, 96, 2, {w4}]", 115552,
+         "Add neighboring horizontal context without further downsampling.",
+         ["3×3 Conv 64→80 and 80→96, stride 1", "Each convolution: BatchNorm2d and ReLU", "Total horizontal receptive field: 39px"], "Overlapping descriptors encode local strokes and neighboring characters."),
+        ("ah_collapse", "Height collapse", "Encoder", f"[B, 96, 2, {w4}]", f"[B, {w4}, 64]", 12352,
+         "Turn the 2D map into a sequence of 64-dimensional descriptors.",
+         ["Conv 2×1, 96→64, with bias", "Squeeze the height dimension and transpose"], "One descriptor every four input pixels."),
+        ("ah_pool", "Glyph-center pooling", "Preprocessor", "[2B, 40, 64] (training)", "[2B, 8, 64]", 0,
+         "Training only: softly pool descriptors around the generated letter centers.",
+         ["Training uses 160px strips / 40 frames, regardless of the selected inference width", "Gaussian-shaped softmax weights; σ = 2.4px", "The centers are approximate after shear"], "Provides paired local supervision without cropping the input into individual letters."),
+        ("ah_contrast", "Contrastive loss", "Output Head", "[B×8, 64] × 2", "[B×8, B×8]", 0,
+         "Bring corresponding positions across font views together and distinguish different letters.",
+         ["L2-normalize pooled descriptors and divide cosine similarity by 0.09", "Mask off-diagonal examples with the same letter", "Average cross-entropy in A→B and B→A directions"], "Reduce font/style reliance without treating repeated letters as false negatives."),
+        ("ah_letters", "Letter head", "Output Head", "[2B×8, 64]", "[2B×8, 27]", 1755,
+         "Training-only auxiliary letter classifier.",
+         ["Linear 64→27 on unnormalized pooled vectors", "Cross-entropy against the synthetic letter labels"], "Encourage retention of letter identity. The head is not used for inference."),
+        ("ah_infer", "Dense alignment", "Decoder", f"[B, {w4}, 64]", "DTW path → spans", 0,
+         "At inference normalize descriptors and compare the source and reference via DTW.",
+         ["Reverse feature order for RTL; do not mirror pixels", "Squared descriptor distances feed existing DTW and seam projection", "DTW and word-span labels are not used for training"], "Align real cutouts without letter-center annotations."),
+    ]
+    nodes = [dict(id=id_, name=name, short=name, kind=kind, scale="stride 4" if id_ != "ah_input" else "input",
+                  in_shape=inp, out_shape=out, params=params, param_pct=round(params*100/total, 2),
+                  role=role, ops=ops, why=why)
+             for id_, name, kind, inp, out, params, role, ops, why in specs]
+    edges = [dict(from_=a, to=b, kind=k) for a, b, k in [
+        ("ah_input", "ah_first", "main"), ("ah_first", "ah_middle", "down"),
+        ("ah_middle", "ah_last", "down"), ("ah_last", "ah_collapse", "main"),
+        ("ah_collapse", "ah_pool", "main"), ("ah_pool", "ah_contrast", "head"),
+        ("ah_pool", "ah_letters", "head"), ("ah_collapse", "ah_infer", "main")]]
+    for edge in edges:
+        edge["from"] = edge.pop("from_")
+    return dict(model_key="alignheb", name="AlignHeb · Paired Strip Encoder",
+                subtitle="Shared CNN · 4px horizontal stride · 39px receptive field · supervised synthetic pairs",
+                total_params=total, fp16_mb=round(total*2/(1024*1024), 1), nodes=nodes, edges=edges)
+
+
 @lru_cache(maxsize=24)
 def get_arch_spec(input_h: int = 384, input_w: int = 384, model_key: str = "stage2") -> dict:
+    if model_key == "alignheb":
+        return describe_alignheb_architecture(input_w)
     if model_key == "orient_heb":
         return describe_orient_heb_architecture(input_h=input_h, input_w=input_w)
     if model_key == "orli":
@@ -3225,6 +3280,10 @@ def run_line_cutouts_request(payload: dict[str, Any]) -> dict[str, Any]:
     result["source_label"] = source_label
     result["cache_hit"] = cache_hit
     result["runtime"] = pipe.runtime_info()
+    if payload.get("alignheb"):
+        from alignheb.preprocess import make_strip
+        result["strip"] = make_strip(im_use, result["lines"], pred["ink_alpha"],
+                                     payload.get("strip_height", 32), payload.get("strip_gap", 12))
     return result
 
 
@@ -3249,6 +3308,102 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if url.path == "/":
                 return self.respond(200, HTML_PATH.read_bytes(), "text/html; charset=utf-8")
+            if url.path == "/alignheb":
+                return self.respond(200, (HERE.parent / "alignheb" / "index.html").read_bytes(), "text/html; charset=utf-8")
+            if url.path == "/alignheb/synthetic":
+                return self.respond(200, (HERE.parent / "alignheb" / "synthetic.html").read_bytes(), "text/html; charset=utf-8")
+            if url.path == "/alignheb/jepa":
+                gallery = HERE.parent / "alignheb" / ".jepa" / "gallery.html"
+                if not gallery.is_file():
+                    return self.respond(404, b"Run python -m alignheb.jepa_eval first.", "text/plain")
+                return self.respond(200, gallery.read_bytes(), "text/html; charset=utf-8")
+            if url.path == "/alignheb/jepa/v2":
+                gallery = HERE.parent / "alignheb" / ".jepa" / "v2" / "gallery.html"
+                if not gallery.is_file():
+                    return self.respond(404, b"Run .venv/bin/python -m alignheb.jepa_v2_gallery first.", "text/plain")
+                return self.respond(200, gallery.read_bytes(), "text/html; charset=utf-8")
+            if url.path == "/alignheb/jepa/v3":
+                gallery = HERE.parent / "alignheb" / ".jepa" / "v3" / "index.html"
+                if not gallery.is_file():
+                    return self.respond(404, b"Run .venv/bin/python -m alignheb.jepa_v3_review first.", "text/plain")
+                return self.respond(200, gallery.read_bytes(), "text/html; charset=utf-8")
+            if url.path == "/alignheb/jepa/v3/trained":
+                gallery = HERE.parent / "alignheb" / ".jepa" / "v3" / "trained.html"
+                if not gallery.is_file():
+                    return self.respond(404, b"Run .venv/bin/python -m alignheb.jepa_v3_gallery first.", "text/plain")
+                return self.respond(200, gallery.read_bytes(), "text/html; charset=utf-8")
+            if url.path == "/alignheb/jepa/long":
+                gallery = HERE.parent / "alignheb" / ".jepa" / "long" / "gallery.html"
+                if not gallery.is_file():
+                    return self.respond(404, b"Run .venv/bin/python -m alignheb.jepa_long_gallery first.", "text/plain")
+                return self.respond(200, gallery.read_bytes(), "text/html; charset=utf-8")
+            if url.path == "/alignheb/experiments":
+                return self.respond(200, (HERE.parent / "alignheb" / "experiments.html").read_bytes(), "text/html; charset=utf-8")
+            if url.path == "/api/alignheb/paired-example":
+                import random
+                from PIL import Image, ImageOps
+                from alignheb import encoder, visual
+                rng = random.Random(421)
+                fonts = encoder.split_fonts()[0]
+                text = "אבגא דהוז"
+                chars = list(text.replace(" ", ""))
+                views = []
+                for font in fonts[:2]:
+                    ink, centers = encoder.view(rng, font["id"], text)
+                    views.append({"font": font["label"], "png": visual.png_url(ImageOps.invert(Image.fromarray(ink))),
+                                  "centers": centers})
+                return self.respond(200, {"characters": chars, "text": text, "views": views},
+                                    "application/json; charset=utf-8")
+            if url.path == "/api/alignheb/sinai":
+                from alignheb import sinai
+                sample = q.get("sample", [""])[0]
+                if not sample:
+                    fonts = [{"id": f["id"], "label": f["label"]} for f in sinai.control.eligible_fonts()]
+                    return self.respond(200, {"samples": sinai.catalog(), "fonts": fonts}, "application/json; charset=utf-8")
+                result = sinai.experiment(sample, q.get("source", ["orli"])[0], q.get("font", [""])[0],
+                                          cap=q.get("cap", ["0"])[0] == "1")
+                return self.respond(200, result, "application/json; charset=utf-8")
+            if url.path == "/api/alignheb/sinai/file":
+                from alignheb.sinai import sample_path
+                suffix = q.get("suffix", [""])[0]
+                mime = {".jpg": "image/jpeg", ".txt": "text/plain; charset=utf-8",
+                        ".json": "application/json; charset=utf-8",
+                        ".orli.json": "application/json; charset=utf-8"}
+                if suffix not in mime:
+                    raise ValueError("Unknown Sinai file type")
+                path = sample_path(q.get("sample", [""])[0], suffix)
+                return self.respond(200, path.read_bytes(), mime[suffix])
+            if url.path == "/api/alignheb/experiment-summary":
+                summary = HERE.parent / "alignheb" / "experiment-summary.json"
+                if not summary.is_file():
+                    return self.respond(404, {"error": "Aggregate results are not available"}, "application/json; charset=utf-8")
+                return self.respond(200, json.loads(summary.read_text(encoding="utf-8")), "application/json; charset=utf-8")
+            if url.path == "/api/alignheb/experiment":
+                q = parse_qs(url.query, keep_blank_values=True)
+                allowed = {"seed", "page_index", "line_width_factor", "rate", "pairing", "mode"}
+                if set(q) - allowed or any(len(values) != 1 for values in q.values()):
+                    raise ValueError("Unknown or repeated experiment parameter")
+                seed = int(q.get("seed", ["42"])[0])
+                page_index = int(q.get("page_index", ["0"])[0])
+                factor = float(q.get("line_width_factor", ["2.5"])[0])
+                rate = float(q.get("rate", ["0.2"])[0])
+                if seed != 42 or not 0 <= page_index < 100 or factor not in (1, 2.5) or rate not in (0, 0.1, 0.2, 0.3):
+                    raise ValueError("Expected seed 42, page_index 0–99, line_width_factor 1 or 2.5, and rate 0, 0.1, 0.2 or 0.3")
+                from alignheb.visual import experiment_page
+                pairing = q.get("pairing", ["random"])[0]
+                mode = q.get("mode", ["substitute"])[0]
+                if mode not in {"substitute", "edges", "insert", "delete", "mixed"}:
+                    raise ValueError("Unknown transcript edit")
+                return self.respond(200, experiment_page(seed, page_index, factor, rate, pairing, mode), "application/json; charset=utf-8")
+            if url.path == "/api/alignheb/fonts":
+                from alignheb.fonts import handwriting_fonts
+                return self.respond(200, {"fonts": [{k: v for k, v in f.items() if k != "path"} for f in handwriting_fonts()]}, "application/json; charset=utf-8")
+            if url.path == "/api/alignheb/font":
+                from alignheb.fonts import font_bytes
+                return self.respond(200, font_bytes(q.get("id", [""])[0]), "font/ttf")
+            if url.path == "/api/alignheb/font-info":
+                from alignheb.fonts import font_info
+                return self.respond(200, font_info(q.get("id", [""])[0]), "application/json; charset=utf-8")
             if url.path == "/api/options":
                 return self.respond(
                     200,

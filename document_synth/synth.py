@@ -45,10 +45,10 @@ ROOT = Path(__file__).resolve().parent.parent
 ASSET_ROOT = Path(os.environ.get("DOCUMENT_SYNTH_ASSET_ROOT", ROOT)).expanduser()
 HEBREW_ZIP = ASSET_ROOT / "hebrew-fonts.zip"
 DATA_DIR = ASSET_ROOT / "data"
-REAL_PAGE = Path(os.environ.get("DOCUMENT_SYNTH_REAL_PAGE", ROOT / "0_p1.jpg")).expanduser()
 IN_THE_WILD_DIR = Path(
     os.environ.get("DOCUMENT_SYNTH_WILD_DIR", ROOT / "ink_sep" / "in_the_wild")
 ).expanduser()
+REAL_PAGE = Path(os.environ.get("DOCUMENT_SYNTH_REAL_PAGE", IN_THE_WILD_DIR / "0_p1.jpg")).expanduser()
 TEXTURE_DIR = Path(__file__).resolve().parent / "textures" / "photos_public_domain"
 EXOTIC_FONT_DIR = Path(__file__).resolve().parent / "fonts" / "exotic"
 
@@ -521,11 +521,12 @@ def _casia_wptt_lines() -> list[list[list[tuple[int, int]]]]:
     return lines
 
 
-def _load_pil_font(source: str | bytes, px_size: int) -> ImageFont.FreeTypeFont:
+def _load_pil_font(source: str | bytes, px_size: int, *, layout_engine=None) -> ImageFont.FreeTypeFont:
     px_size = max(10, int(round(px_size)))
+    kwargs = {"layout_engine": layout_engine} if layout_engine is not None else {}
     if isinstance(source, bytes):
-        return ImageFont.truetype(io.BytesIO(source), px_size)
-    return ImageFont.truetype(source, px_size)
+        return ImageFont.truetype(io.BytesIO(source), px_size, **kwargs)
+    return ImageFont.truetype(source, px_size, **kwargs)
 
 
 def _hebrew_visual_text(text: str) -> str:
@@ -781,6 +782,259 @@ def _draw_casia_foreground(
     return np.clip(arr, 0.0, 1.0)
 
 
+_RTL_PAREN_TRANS = str.maketrans("()", ")(")
+
+
+def _htr_word_to_visual(word: str) -> str:
+    """Convert a pure-RTL logical Hebrew token (+ safe punctuation) to visual LTR order for BASIC Pillow."""
+    return word.translate(_RTL_PAREN_TRANS)[::-1]
+
+
+def _invert_elastic_points(pts: np.ndarray, dx: np.ndarray, dy: np.ndarray, H: int, W: int, n_iter: int = 4) -> np.ndarray:
+    """Invert arr_out[y, x] = arr_in[y + dy(y, x), x + dx(y, x)] on an (N, 2) point array."""
+    p = np.asarray(pts, dtype=np.float32).reshape(-1, 2)
+    xo = p[:, 0].copy()
+    yo = p[:, 1].copy()
+    for _ in range(n_iter):
+        ddx = map_coordinates(dx, [np.clip(yo, 0, H - 1), np.clip(xo, 0, W - 1)], order=1, mode="nearest")
+        ddy = map_coordinates(dy, [np.clip(yo, 0, H - 1), np.clip(xo, 0, W - 1)], order=1, mode="nearest")
+        xo = p[:, 0] - ddx
+        yo = p[:, 1] - ddy
+    return np.stack([xo, yo], axis=-1).astype(np.float32)
+
+
+def _render_htr_lines_onto_canvas(
+    rng: np.random.Generator,
+    canvas: Image.Image,
+    H: int,
+    W: int,
+    ss: int,
+    line_ys: list[float],
+    line_spacing: float,
+    font: ImageFont.FreeTypeFont,
+    base_font_px: int,
+    stroke_scale: str,
+    hang_mode: bool,
+    hang_top: bool,
+    keep_crisp: bool,
+    baseline_y_rel: float | None,
+    htr_spec: dict,
+    word_boxes: list[tuple[int, int, int, int]],
+    raw_font_lines: list[dict],
+    baselines_out: list[dict] | None,
+) -> list[dict]:
+    """Render exact-GT RTL Hebrew lines right-to-left with zero word clipping and full geometry tracking."""
+    safe_x0, safe_x1 = htr_spec["safe_x_bounds"]
+    sample_words_fn = htr_spec["sample_words_fn"]
+    raw_htr_lines: list[dict] = []
+    if safe_x1 - safe_x0 < max(80.0, line_spacing * 2.2):
+        return raw_htr_lines
+
+    # Measure constant non-ascender top for hang_top alignment so tall lameds rise naturally above the line
+    ref_top_rel: float | None = None
+    try:
+        rbb_top = font.getbbox("בדהוחטכמנסעפצרת")
+        if rbb_top is not None and rbb_top[3] > rbb_top[1]:
+            ref_top_rel = float(rbb_top[1])
+    except Exception:
+        ref_top_rel = None
+
+    for base_y in line_ys:
+        if rng.random() < 0.05:
+            continue
+        span_x = safe_x1 - safe_x0
+        rm_jitter = float(rng.uniform(0.0, min(26.0, 0.04 * span_x)))
+        line_right = safe_x1 - rm_jitter
+        # Mix realistic full lines (78%) and shorter paragraph-ending / phrase lines (22%)
+        if rng.random() < 0.22:
+            budget_frac = float(rng.uniform(0.28, 0.64))
+        else:
+            budget_frac = float(rng.uniform(0.74, 0.98))
+        budget_px = max(line_spacing * 2.0, (line_right - safe_x0) * budget_frac)
+        line_left_lim = max(safe_x0, line_right - budget_px)
+
+        est_chars = max(12, int(round(budget_px / max(6.0, base_font_px * 0.44))))
+        cand_words, text_source = sample_words_fn(rng, est_chars)
+        if not cand_words:
+            continue
+
+        space_mult = rng.uniform(0.30, 0.54)
+        space_px = base_font_px * ss * float(space_mult)
+        budget_ss = (line_right - line_left_lim) * ss
+
+        # Fit whole logical Hebrew words right-to-left without ever clipping a word
+        fitted: list[tuple[str, str, tuple[int, int, int, int], float]] = []
+        used_ss = 0.0
+        for w_log in cand_words:
+            if not w_log:
+                continue
+            w_vis = _htr_word_to_visual(w_log)
+            try:
+                bb = font.getbbox(w_vis)
+            except Exception:
+                bb = None
+            if bb is None or bb[2] <= bb[0] or bb[3] <= bb[1]:
+                continue
+            bw = float(bb[2] - bb[0])
+            gap_before = space_px * float(rng.uniform(0.76, 1.32)) if fitted else 0.0
+            if used_ss + gap_before + bw > budget_ss:
+                break
+            fitted.append((w_log, w_vis, bb, gap_before))
+            used_ss += gap_before + bw
+            if len(fitted) >= 14:
+                break
+
+        if not fitted:
+            continue
+        gt_text = " ".join(item[0] for item in fitted)
+        if len(gt_text) < 3:
+            continue
+
+        line_drift = 0.0 if keep_crisp else float(rng.uniform(-1.8, 1.8)) * ss
+        if hang_mode:
+            y_anchor = base_y * ss + (0.0 if hang_top else -base_font_px * ss * 0.78)
+        else:
+            y_anchor = (base_y - base_font_px * float(rng.uniform(0.72, 0.90))) * ss
+
+        # Render all words of this line into temporary buffers FIRST so any failure leaves zero orphan ink
+        staged: list[tuple[Image.Image, int, int, float, float, float, float, float]] = []
+        cursor_r = line_right * ss
+        ok_line = True
+        for w_log, w_vis, bbox, gap_before in fitted:
+            cursor_r -= gap_before
+            bw = bbox[2] - bbox[0]
+            bh = bbox[3] - bbox[1]
+            wx_left_ss = cursor_r - bw
+            wy = y_anchor + line_drift + float(rng.uniform(-1.5, 1.5)) * ss
+            if hang_mode and hang_top and ref_top_rel is not None:
+                wy = base_y * ss - ref_top_rel + float(rng.uniform(-1.2, 1.2)) * ss
+            elif hang_mode and not hang_top and baseline_y_rel is not None:
+                wy = base_y * ss - baseline_y_rel + float(rng.uniform(-1.2, 1.2)) * ss
+
+            w_pad = 12 * ss
+            w_img = Image.new("L", (bw + w_pad * 2, bh + w_pad * 2), 0)
+            sw_font = 1 if (stroke_scale == "thick" and rng.random() < 0.30) else 0
+            try:
+                ImageDraw.Draw(w_img).text(
+                    (w_pad - bbox[0], w_pad - bbox[1]),
+                    w_vis,
+                    font=font,
+                    fill=255,
+                    stroke_width=sw_font,
+                )
+            except OSError:
+                ok_line = False
+                break
+
+            ang = 0.0 if keep_crisp else float(rng.uniform(-3.0, 3.0))
+            if abs(ang) > 0.4:
+                w_img = w_img.rotate(ang, resample=Image.Resampling.BILINEAR, expand=False)
+            w_bb = w_img.getbbox()
+            if w_bb is None or w_bb[2] <= w_bb[0] or w_bb[3] <= w_bb[1]:
+                ok_line = False
+                break
+
+            px0 = int(round(wx_left_ss - w_pad))
+            py0 = int(round(wy + bbox[1] - w_pad))
+            ink_x0_ss = px0 + w_bb[0]
+            ink_y0_ss = py0 + w_bb[1]
+            ink_x1_ss = px0 + w_bb[2]
+            ink_y1_ss = py0 + w_bb[3]
+
+            # Strict canvas interior check (never clip any glyph edge against canvas)
+            if (
+                ink_x0_ss < int(safe_x0 * ss) - 2 * ss
+                or ink_x1_ss > int(safe_x1 * ss) + 2 * ss
+                or ink_y0_ss < 4 * ss
+                or ink_y1_ss > (H - 4) * ss
+            ):
+                ok_line = False
+                break
+
+            wx0_1x = float(ink_x0_ss) / float(ss)
+            wy0_1x = float(ink_y0_ss) / float(ss)
+            wx1_1x = float(ink_x1_ss) / float(ss)
+            wy1_1x = float(ink_y1_ss) / float(ss)
+            wy_top = float(wy + bbox[1]) / float(ss)
+            wy_bot = float(wy + bbox[3]) / float(ss)
+            if baseline_y_rel is not None:
+                wy_base = float(np.clip((wy + baseline_y_rel) / float(ss), wy_top + 0.35 * (wy_bot - wy_top), wy_bot))
+            else:
+                wy_base = wy_top + 0.86 * (wy_bot - wy_top)
+
+            staged.append((w_img, px0, py0, wx0_1x, wy0_1x, wx1_1x, wy1_1x, wy_base))
+            cursor_r = wx_left_ss
+            line_drift += float(rng.uniform(-0.9, 0.9)) * ss
+
+        if not ok_line or not staged:
+            continue
+
+        # Paste all verified words cleanly onto canvas
+        line_word_anchors: list[tuple[float, float]] = []
+        for w_img, px0, py0, wx0_1x, wy0_1x, wx1_1x, wy1_1x, wy_base in staged:
+            x1_c = max(0, px0)
+            y1_c = max(0, py0)
+            x2_c = min(W * ss, px0 + w_img.width)
+            y2_c = min(H * ss, py0 + w_img.height)
+            if x2_c > x1_c and y2_c > y1_c:
+                sub = w_img.crop((x1_c - px0, y1_c - py0, x2_c - px0, y2_c - py0))
+                dst = canvas.crop((x1_c, y1_c, x2_c, y2_c))
+                merged = Image.fromarray(np.maximum(np.asarray(dst), np.asarray(sub)), mode="L")
+                canvas.paste(merged, (x1_c, y1_c))
+            word_boxes.append((int(wx0_1x), int(wy0_1x), int(wx1_1x), int(wy1_1x)))
+            line_word_anchors.append((wx0_1x, wy_base))
+            line_word_anchors.append((wx1_1x, wy_base))
+
+        # Order words L->R for clean contour construction (staged[0] is rightmost, staged[-1] is leftmost)
+        words_lr = sorted(staged, key=lambda s: s[3])
+        x_min_l = min(s[3] for s in words_lr)
+        x_max_l = max(s[5] for s in words_lr)
+        y_min_l = min(s[4] for s in words_lr)
+        y_max_l = max(s[6] for s in words_lr)
+        if x_max_l <= x_min_l + 6.0 or y_max_l <= y_min_l + 4.0:
+            continue
+
+        w_cx = np.array([0.5 * (s[3] + s[5]) for s in words_lr], dtype=np.float32)
+        w_yb = np.array([s[7] for s in words_lr], dtype=np.float32)
+        xs = np.linspace(x_min_l, x_max_l, 16, dtype=np.float32)
+        base_ys = np.interp(xs, w_cx, w_yb).astype(np.float32)
+        line_asc = max(4.0, max(s[7] - s[4] for s in words_lr) + 1.5)
+        line_desc = max(2.0, max(s[6] - s[7] for s in words_lr) + 1.5)
+
+        top_pts = np.stack([xs, base_ys - line_asc], axis=-1).astype(np.float32)
+        base_pts = np.stack([xs, base_ys], axis=-1).astype(np.float32)
+        bot_pts = np.stack([xs, base_ys + line_desc], axis=-1).astype(np.float32)
+        # Leftmost word center (last logical word) and rightmost word center (first logical word)
+        lw = words_lr[0]
+        rw = words_lr[-1]
+        end_pts = np.array(
+            [
+                [0.5 * (lw[3] + lw[5]), 0.5 * (lw[4] + lw[6])],
+                [0.5 * (rw[3] + rw[5]), 0.5 * (rw[4] + rw[6])],
+            ],
+            dtype=np.float32,
+        )
+
+        raw_htr_lines.append(
+            {
+                "text": gt_text,
+                "text_source": text_source,
+                "top_pts": top_pts,
+                "base_pts": base_pts,
+                "bot_pts": bot_pts,
+                "end_pts": end_pts,
+                "flat_y": float(np.median(base_ys)),
+                "font_px": int(base_font_px),
+                "line_spacing_px": float(line_spacing),
+            }
+        )
+        if baselines_out is not None and len(line_word_anchors) >= 2:
+            arr_pts = np.asarray(line_word_anchors, dtype=np.float32)
+            raw_font_lines.append({"pts": arr_pts, "flat_y": float(np.median(arr_pts[:, 1])), "rtl": True})
+
+    return raw_htr_lines
+
+
 def _draw_font_foreground(
     rng: np.random.Generator,
     H: int,
@@ -798,6 +1052,8 @@ def _draw_font_foreground(
     body_rows: dict | None = None,
     markers: dict | None = None,
     char_pts_out: list[tuple[float, float, int]] | None = None,
+    htr_spec: dict | None = None,
+    htr_lines_out: list[dict] | None = None,
 ) -> tuple[np.ndarray, str, list[tuple[int, int, int, int]]]:
     """Render multi-line text using Hebrew, multi-script, or curated exotic/conlang fonts with natural jitter."""
     ss = 3 if stroke_scale == "micro" else 2
@@ -812,8 +1068,15 @@ def _draw_font_foreground(
     lang = "hebrew"
     is_printed_font = False
     exotic_entry: dict[str, str] | None = None
+    layout_engine = ImageFont.Layout.BASIC if htr_spec is not None else None
 
-    if script_kind == "exotic_scripts":
+    if htr_spec is not None:
+        choice = str(htr_spec["font_archive_path"])
+        lang = "hebrew"
+        font_label = Path(choice).name
+        font_source = _hebrew_font_bytes(choice)
+        is_printed_font = False
+    elif script_kind == "exotic_scripts":
         ex_pool = _exotic_font_catalog(exotic_split if exotic_split != "off" else "train")
         if ex_pool:
             exotic_entry = ex_pool[int(rng.integers(0, len(ex_pool)))]
@@ -877,7 +1140,7 @@ def _draw_font_foreground(
     min_px = 11 if stroke_scale == "micro" else 14
     base_font_px = max(min_px, int(round(line_spacing * float(rng.uniform(*size_mult)))))
     try:
-        font = _load_pil_font(font_source, base_font_px * ss)
+        font = _load_pil_font(font_source, base_font_px * ss, layout_engine=layout_engine)
         # Normalize undersized/oversized fonts (e.g. OHAnerShapiro-Serif renders at 0.41x nominal height)
         # so glyphs never shrink into fused blobs whose centerlines collapse to single horizontal lines
         if exotic_entry is not None:
@@ -904,7 +1167,7 @@ def _draw_font_foreground(
             if actual_h < target_h * 0.78 or actual_h > line_spacing * 0.92:
                 scale_fix = float(np.clip(target_h / max(actual_h, 2.0), 0.55, 2.6))
                 base_font_px = max(min_px, int(round(base_font_px * scale_fix)))
-                font = _load_pil_font(font_source, base_font_px * ss)
+                font = _load_pil_font(font_source, base_font_px * ss, layout_engine=layout_engine)
     except Exception:
         return _draw_asemic_foreground(rng, H, W, line_ys, line_spacing, 2.0), "asemic-fallback", []
 
@@ -913,12 +1176,12 @@ def _draw_font_foreground(
     rtl = lang == "hebrew" or (exotic_entry is not None and exotic_entry["script"] in ("phoenician", "imperial_aramaic"))
     hang_mode = hang_on_line and rtl
     hang_top = bool(rng.random() < 0.65)
-    add_niqqud = bool(lang == "hebrew" and rng.random() < 0.24)
+    add_niqqud = False if htr_spec is not None else bool(lang == "hebrew" and rng.random() < 0.24)
     keep_crisp = bool(crisp_mode or (is_printed_font and rng.random() < 0.70))
 
     # Measure exact typographic baseline y-offset (distance from draw.text y-origin to non-descender bottom)
     baseline_y_rel: float | None = None
-    if baselines_out is not None or markers:
+    if baselines_out is not None or markers or htr_spec is not None:
         if lang == "hebrew":
             ref_str = _filter_blacklisted_chars("בדהוחטיכלמנסעפצרת", char_blacklist)[:6] or "מ"
         elif exotic_entry is not None:
@@ -1029,8 +1292,31 @@ def _draw_font_foreground(
                     short_line_map[int(ci)] = (float(xb0), float(xb1), nw)
 
     raw_font_lines: list[dict] = []
+    raw_htr_lines: list[dict] = []
 
-    for line_i, base_y in enumerate(line_ys):
+    if htr_spec is not None:
+        raw_htr_lines = _render_htr_lines_onto_canvas(
+            rng=rng,
+            canvas=canvas,
+            H=H,
+            W=W,
+            ss=ss,
+            line_ys=line_ys,
+            line_spacing=line_spacing,
+            font=font,
+            base_font_px=base_font_px,
+            stroke_scale=stroke_scale,
+            hang_mode=hang_mode,
+            hang_top=hang_top,
+            keep_crisp=keep_crisp,
+            baseline_y_rel=baseline_y_rel,
+            htr_spec=htr_spec,
+            word_boxes=word_boxes,
+            raw_font_lines=raw_font_lines,
+            baselines_out=baselines_out,
+        )
+
+    for line_i, base_y in ([] if htr_spec is not None else enumerate(line_ys)):
         if line_i in skip_line_indices:
             continue
         if body_rows is not None:
@@ -1356,9 +1642,17 @@ def _draw_font_foreground(
                 yo = c_arr[:, 1] - ddy
             for idx_c in range(len(char_pts_out)):
                 char_pts_out[idx_c] = (float(xo[idx_c]), float(yo[idx_c]), char_pts_out[idx_c][2])
+        if htr_lines_out is not None and raw_htr_lines:
+            for entry in raw_htr_lines:
+                entry["top_pts"] = _invert_elastic_points(entry["top_pts"], dx, dy, H, W, n_iter=4)
+                entry["base_pts"] = _invert_elastic_points(entry["base_pts"], dx, dy, H, W, n_iter=4)
+                entry["bot_pts"] = _invert_elastic_points(entry["bot_pts"], dx, dy, H, W, n_iter=4)
+                entry["end_pts"] = _invert_elastic_points(entry["end_pts"], dx, dy, H, W, n_iter=4)
 
     if baselines_out is not None:
         baselines_out.extend(raw_font_lines)
+    if htr_lines_out is not None:
+        htr_lines_out.extend(raw_htr_lines)
 
     # Restore solid stroke cores for ultra-hairline handwriting fonts that lose peak opacity during 2x->1x + warp
     pos = arr[arr > 0.12]
@@ -4664,12 +4958,137 @@ def _filter_lines_and_region(
     return active_ys, keep_mask, fill_mode
 
 
+def _filter_htr_lines_flat(
+    raw_htr_lines: list[dict],
+    region_keep_mask: np.ndarray | None,
+    alpha_ink: np.ndarray,
+    *,
+    edge_exclude_mask: np.ndarray | None = None,
+    alpha_ink_raw: np.ndarray | None = None,
+    page_mask_full: np.ndarray | None = None,
+    min_ink_retention: float = 0.985,
+) -> list[dict]:
+    """Strictly drop any HTR line that is clipped or occluded by page bounds, masks, or binder holes."""
+    if not raw_htr_lines:
+        return []
+    H, W = alpha_ink.shape
+    kept: list[dict] = []
+    for item in raw_htr_lines:
+        all_pts = np.concatenate([item["top_pts"], item["base_pts"], item["bot_pts"]], axis=0)
+        x0 = int(math.floor(float(all_pts[:, 0].min())))
+        x1 = int(math.ceil(float(all_pts[:, 0].max())))
+        y0 = int(math.floor(float(all_pts[:, 1].min())))
+        y1 = int(math.ceil(float(all_pts[:, 1].max())))
+        if x0 < 2 or y0 < 2 or x1 >= W - 2 or y1 >= H - 2 or x1 <= x0 + 6 or y1 <= y0 + 4:
+            continue
+        if region_keep_mask is not None:
+            if float(region_keep_mask[y0 : y1 + 1, x0 : x1 + 1].min()) < 0.99:
+                continue
+        if page_mask_full is not None:
+            if float(page_mask_full[y0 : y1 + 1, x0 : x1 + 1].min()) < 0.95:
+                continue
+        if edge_exclude_mask is not None:
+            if float(edge_exclude_mask[y0 : y1 + 1, x0 : x1 + 1].max()) > 0.05:
+                continue
+        if alpha_ink_raw is not None:
+            orig_m = float(alpha_ink_raw[y0 : y1 + 1, x0 : x1 + 1].sum())
+            vis_m = float(alpha_ink[y0 : y1 + 1, x0 : x1 + 1].sum())
+            if orig_m < 25.0 or (vis_m / max(orig_m, 1e-5)) < min_ink_retention:
+                continue
+        else:
+            if float(alpha_ink[y0 : y1 + 1, x0 : x1 + 1].sum()) < 25.0:
+                continue
+        kept.append(item)
+    return kept
+
+
+def _finalize_htr_lines(
+    warped_htr_lines: list[dict],
+    vis_h: int,
+    vis_w: int,
+    page_mask_crop: np.ndarray,
+    alpha_gt: np.ndarray,
+    margin_px: float = 4.0,
+) -> list[dict]:
+    """Verify warped HTR lines are 100% inside the visible front page with ink at both ends."""
+    if not warped_htr_lines:
+        return []
+    out: list[dict] = []
+    for item in warped_htr_lines:
+        top_pts = np.asarray(item["top_pts"], dtype=np.float32)
+        base_pts = np.asarray(item["base_pts"], dtype=np.float32)
+        bot_pts = np.asarray(item["bot_pts"], dtype=np.float32)
+        end_pts = np.asarray(item["end_pts"], dtype=np.float32)
+        all_pts = np.concatenate([top_pts, base_pts, bot_pts, end_pts], axis=0)
+        if not np.all(np.isfinite(all_pts)):
+            continue
+        if (
+            float(all_pts[:, 0].min()) < margin_px
+            or float(all_pts[:, 0].max()) > float(vis_w - 1) - margin_px
+            or float(all_pts[:, 1].min()) < margin_px
+            or float(all_pts[:, 1].max()) > float(vis_h - 1) - margin_px
+        ):
+            continue
+        ix = np.clip(np.round(all_pts[:, 0]).astype(np.int32), 0, vis_w - 1)
+        iy = np.clip(np.round(all_pts[:, 1]).astype(np.int32), 0, vis_h - 1)
+        if float(page_mask_crop[iy, ix].min()) < 0.85:
+            continue
+
+        # Verify foreground ink exists at BOTH ends of the line (last logical word on left, first on right)
+        r_chk = max(6, int(round(float(item.get("font_px", 24)) * 0.45)))
+        ends_ok = True
+        for ex, ey in end_pts:
+            exi, eyi = int(round(float(ex))), int(round(float(ey)))
+            patch_a = alpha_gt[
+                max(0, eyi - r_chk) : min(vis_h, eyi + r_chk + 1),
+                max(0, exi - r_chk) : min(vis_w, exi + r_chk + 1),
+            ]
+            if patch_a.size == 0 or float(patch_a.max()) < 0.15:
+                ends_ok = False
+                break
+        if not ends_ok:
+            continue
+
+        dx = float(base_pts[-1, 0] - base_pts[0, 0])
+        dy = float(base_pts[-1, 1] - base_pts[0, 1])
+        # Reject accidentally inverted or near-vertical lines (must stay upright L->R horizontal)
+        if dx <= 12.0 or abs(dy) > dx * 0.55:
+            continue
+        angle_deg = math.degrees(math.atan2(dy, dx))
+        poly = np.concatenate([top_pts, bot_pts[::-1]], axis=0)
+        bx0 = float(poly[:, 0].min())
+        by0 = float(poly[:, 1].min())
+        bx1 = float(poly[:, 0].max())
+        by1 = float(poly[:, 1].max())
+        out.append(
+            {
+                "text": str(item["text"]),
+                "text_source": str(item.get("text_source", "")),
+                "baseline_px": [[round(float(x), 2), round(float(y), 2)] for x, y in base_pts],
+                "top_px": [[round(float(x), 2), round(float(y), 2)] for x, y in top_pts],
+                "bot_px": [[round(float(x), 2), round(float(y), 2)] for x, y in bot_pts],
+                "polygon_px": [[round(float(x), 2), round(float(y), 2)] for x, y in poly],
+                "bbox_px": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
+                "angle_deg": round(float(angle_deg), 2),
+                "font_px": int(item.get("font_px", 0)),
+                "line_spacing_px": round(float(item.get("line_spacing_px", 0.0)), 1),
+                "_sort_y": float(np.median(base_pts[:, 1])),
+            }
+        )
+
+    out.sort(key=lambda d: d["_sort_y"])
+    for d in out:
+        d.pop("_sort_y", None)
+    return out
+
+
 def _render_scene(
     cfg: SynthConfig,
     rng: np.random.Generator,
     vis_h: int,
     vis_w: int,
     composition_resolved: str = "patch",
+    htr_spec: dict | None = None,
 ) -> dict:
     """Core scene renderer supporting both classic single-patch mode and full-page compositions."""
     is_full_page = composition_resolved != "patch"
@@ -4870,7 +5289,10 @@ def _render_scene(
 
     # Shared line grid so foreground text and horizontal notebook rulings align naturally
     spacing_ranges = {"micro": (15.5, 23.0), "fine": (24.0, 40.0), "medium": (36.0, 54.0), "thick": (48.0, 70.0)}
-    line_spacing = float(rng.uniform(*spacing_ranges[scale_resolved]))
+    if htr_spec is not None and htr_spec.get("line_spacing_range") is not None:
+        line_spacing = float(rng.uniform(*htr_spec["line_spacing_range"]))
+    else:
+        line_spacing = float(rng.uniform(*spacing_ranges[scale_resolved]))
     if cfg.layout != "off":
         from .layouts import PITCH, plan_list, plan_rows
 
@@ -4975,7 +5397,8 @@ def _render_scene(
     # lists or prose+short-item blocks so verso bleed-through visibly continues on the same ruled lines
     # and fills empty rows below/above (uses an isolated child RNG so other modes stay bit-identical).
     if (
-        bleed_resolved == "heavy"
+        htr_spec is None
+        and bleed_resolved == "heavy"
         and cfg.layout == "off"
         and short_line_cfg is None
         and is_full_page
@@ -5001,6 +5424,17 @@ def _render_scene(
     word_boxes: list[tuple[int, int, int, int]] = []
     raw_baselines: list[dict] | None = [] if cfg.return_baselines else None
     raw_char_pts: list[tuple[float, float, int]] | None = [] if cfg.return_char_map else None
+    raw_htr_lines: list[dict] | None = [] if htr_spec is not None else None
+    htr_spec_eff: dict | None = None
+    if htr_spec is not None:
+        top_mh, bot_mh, left_mh, right_mh = page_box if page_box is not None else (0.03, 0.03, 0.03, 0.03)
+        hx0 = float(pad) + vis_w * (left_mh + 0.045)
+        hx1 = float(pad) + vis_w * (1.0 - right_mh - 0.045)
+        if region_keep_mask is not None and np.any(region_keep_mask > 0.5):
+            cols_h = np.nonzero((region_keep_mask > 0.5).any(axis=0))[0]
+            hx0 = max(hx0, float(cols_h[0]) + 10.0)
+            hx1 = min(hx1, float(cols_h[-1]) - 10.0)
+        htr_spec_eff = {**htr_spec, "safe_x_bounds": (hx0, hx1)}
     source_desc = domain_resolved
     alpha_ink2 = np.zeros((H, W), dtype=np.float32)
     if domain_resolved == "pure_negative":
@@ -5073,6 +5507,8 @@ def _render_scene(
             body_rows=body_rows,
             markers=markers,
             char_pts_out=raw_char_pts,
+            htr_spec=htr_spec_eff,
+            htr_lines_out=raw_htr_lines,
         )
 
     if region_keep_mask is not None and domain_resolved != "pure_negative":
@@ -5352,8 +5788,8 @@ def _render_scene(
             allow_text=allow_text,
         )
 
-    # Save pre-occlusion ink (after pen physics) so >=80% ink visibility is measured cleanly without dilation bias
-    alpha_ink_pre_occl = alpha_ink.copy() if (cfg.return_baselines and raw_baselines) else None
+    # Save pre-occlusion ink (after pen physics) so ink visibility is measured cleanly without dilation bias
+    alpha_ink_pre_occl = alpha_ink.copy() if ((cfg.return_baselines and raw_baselines) or (raw_htr_lines)) else None
 
     # 5b. Two-page open spread spine/coil
     spine_cx: float | None = None
@@ -5380,6 +5816,7 @@ def _render_scene(
     p3d_meta: dict[str, object] | None = None
     warped_baselines: list[dict] = []
     warped_char_pts: list[tuple[float, float, int]] = []
+    warped_htr_lines: list[dict] = []
     if use_page_3d:
         flat_baselines: list[dict] = []
         if cfg.return_baselines and raw_baselines:
@@ -5393,6 +5830,17 @@ def _render_scene(
                 edge_exclude_mask=edge_exclude_mask,
                 alpha_ink_raw=alpha_ink_pre_occl,
             )
+        flat_htr_lines: list[dict] = (
+            _filter_htr_lines_flat(
+                raw_htr_lines,
+                region_keep_mask,
+                alpha_ink,
+                edge_exclude_mask=edge_exclude_mask,
+                alpha_ink_raw=alpha_ink_pre_occl,
+            )
+            if raw_htr_lines
+            else []
+        )
         bg_size = min(512, max(384, max(vis_h, vis_w)))
         near_style = "stationery_cover" if clutter_resolved == "stationery_cover" else "photo"
         bg_near_lin = _sample_bg_plane_texture(rng, bg_size, bg_size, style=near_style, texture_split=cfg.texture_split)
@@ -5431,6 +5879,19 @@ def _render_scene(
             if pts_tmp:
                 p3d_char_in = np.asarray(pts_tmp, dtype=np.float32)
 
+        n_char_p3d = int(p3d_char_in.shape[0]) if p3d_char_in is not None else 0
+        p3d_pts_combined = p3d_char_in
+        if flat_htr_lines:
+            htr_chunks = [
+                np.concatenate([ln["top_pts"], ln["base_pts"], ln["bot_pts"], ln["end_pts"]], axis=0)
+                - np.array([float(pad), float(pad)], dtype=np.float32)
+                for ln in flat_htr_lines
+            ]
+            htr_arr = np.concatenate(htr_chunks, axis=0).astype(np.float32)
+            p3d_pts_combined = (
+                np.concatenate([p3d_char_in, htr_arr], axis=0) if p3d_char_in is not None else htr_arr
+            )
+
         p3d = render_page_3d(
             rng=rng,
             R_page=R_page[sl_y, sl_x],
@@ -5444,7 +5905,7 @@ def _render_scene(
             bg_depth=cfg.bg_depth,
             framing=framing,
             polylines_px=p3d_polys,
-            char_pts_px=p3d_char_in,
+            char_pts_px=p3d_pts_combined,
         )
         R_crop = p3d["R_lin"]
         alpha_gt = p3d["alpha_gt"]
@@ -5454,13 +5915,23 @@ def _render_scene(
         p3d_meta = p3d["meta"]
         if cfg.return_baselines:
             warped_baselines = p3d.get("polylines_px", [])
-        if cfg.return_char_map and p3d_char_in is not None:
-            proj_c = p3d.get("char_pts_px")
-            vis_c = p3d.get("char_pts_vis")
-            if proj_c is not None and vis_c is not None:
-                for idx_c in range(len(p3d_char_ids)):
-                    if bool(vis_c[idx_c]):
-                        warped_char_pts.append((float(proj_c[idx_c, 0]), float(proj_c[idx_c, 1]), p3d_char_ids[idx_c]))
+        proj_c = p3d.get("char_pts_px")
+        vis_c = p3d.get("char_pts_vis")
+        if cfg.return_char_map and p3d_char_in is not None and proj_c is not None and vis_c is not None:
+            for idx_c in range(n_char_p3d):
+                if bool(vis_c[idx_c]):
+                    warped_char_pts.append((float(proj_c[idx_c, 0]), float(proj_c[idx_c, 1]), p3d_char_ids[idx_c]))
+        if flat_htr_lines and proj_c is not None and vis_c is not None:
+            h_proj = proj_c[n_char_p3d:].reshape(len(flat_htr_lines), 50, 2)
+            h_vis = vis_c[n_char_p3d:].reshape(len(flat_htr_lines), 50)
+            for idx_h, ln in enumerate(flat_htr_lines):
+                if bool(h_vis[idx_h].all()):
+                    entry = dict(ln)
+                    entry["top_pts"] = h_proj[idx_h, 0:16]
+                    entry["base_pts"] = h_proj[idx_h, 16:32]
+                    entry["bot_pts"] = h_proj[idx_h, 32:48]
+                    entry["end_pts"] = h_proj[idx_h, 48:50]
+                    warped_htr_lines.append(entry)
 
         if clutter_resolved in ("finger_shadow", "all_clutter"):
             R_crop, alpha_gt, distractor_gt, fmask = _apply_finger_occluder(
@@ -5510,7 +5981,7 @@ def _render_scene(
             page_mask_full = page_mask_full * (1.0 - cmask)
 
         # 10. Shared 3D cylindrical curl + tilt warp, then center-crop to vis_h x vis_w
-        need_wparams = bool(cfg.return_baselines or cfg.return_char_map)
+        need_wparams = bool(cfg.return_baselines or cfg.return_char_map or (raw_htr_lines is not None))
         if need_wparams:
             flat_baselines = (
                 _clip_and_split_baselines_flat(
@@ -5525,6 +5996,18 @@ def _render_scene(
                     page_mask_full=page_mask_full,
                 )
                 if (cfg.return_baselines and raw_baselines)
+                else []
+            )
+            flat_htr_lines_2d = (
+                _filter_htr_lines_flat(
+                    raw_htr_lines,
+                    region_keep_mask,
+                    alpha_ink,
+                    edge_exclude_mask=edge_exclude_mask,
+                    alpha_ink_raw=alpha_ink_pre_occl,
+                    page_mask_full=page_mask_full,
+                )
+                if raw_htr_lines
                 else []
             )
             R_warped, alpha_warped, dist_warped, gutter_shade, pmask_warped, wparams = _warp_curl_and_perspective(
@@ -5543,6 +6026,23 @@ def _render_scene(
                     b_crop = dict(b)
                     b_crop["pts"] = b["pts"] - np.array([float(pad), float(pad)], dtype=np.float32)
                     warped_baselines.append(b_crop)
+            if flat_htr_lines_2d:
+                htr_flat_pts = np.concatenate(
+                    [
+                        np.concatenate([ln["top_pts"], ln["base_pts"], ln["bot_pts"], ln["end_pts"]], axis=0)
+                        for ln in flat_htr_lines_2d
+                    ],
+                    axis=0,
+                ).astype(np.float32)
+                mapped_h = _map_points_through_2d_warp(htr_flat_pts, H, W, wparams) - np.array([float(pad), float(pad)], dtype=np.float32)
+                mapped_h = mapped_h.reshape(len(flat_htr_lines_2d), 50, 2)
+                for idx_h, ln in enumerate(flat_htr_lines_2d):
+                    entry = dict(ln)
+                    entry["top_pts"] = mapped_h[idx_h, 0:16]
+                    entry["base_pts"] = mapped_h[idx_h, 16:32]
+                    entry["bot_pts"] = mapped_h[idx_h, 32:48]
+                    entry["end_pts"] = mapped_h[idx_h, 48:50]
+                    warped_htr_lines.append(entry)
             if cfg.return_char_map and raw_char_pts:
                 pts_keep = []
                 ids_keep = []
@@ -5583,7 +6083,8 @@ def _render_scene(
         page_mask_crop = np.clip(pmask_warped[sl_y, sl_x], 0.0, 1.0).astype(np.float32)
 
     # 11. Ground-truth centerline heatmap & final degraded RGB camera raster
-    skel_gt = _compute_skeleton_heatmap(alpha_gt, sigma=0.85)
+    skip_skel = bool(htr_spec is not None and htr_spec.get("skip_skeleton", True))
+    skel_gt = None if skip_skel else _compute_skeleton_heatmap(alpha_gt, sigma=0.85)
     low_contrast_ink = (pen_resolved == "faint_pencil") or (ink_name in ("light_blue", "pink_magenta", "pastel_purple"))
     raster_img = _apply_illumination_and_camera(
         rng,
@@ -5662,6 +6163,16 @@ def _render_scene(
         result["reading_direction"] = "rtl" if is_rtl else "ltr"
         result["resolved"]["num_baselines"] = len(b_px)
         result["resolved"]["reading_direction"] = result["reading_direction"]
+    if htr_spec is not None:
+        htr_final = _finalize_htr_lines(
+            warped_htr_lines,
+            vis_h=vis_h,
+            vis_w=vis_w,
+            page_mask_crop=page_mask_crop,
+            alpha_gt=alpha_gt,
+        )
+        result["htr_lines"] = htr_final
+        result["resolved"]["num_htr_lines"] = len(htr_final)
     return result
 
 
@@ -5901,6 +6412,8 @@ def generate_full_page(
     config: SynthConfig | None = None,
     page_w: int | None = None,
     page_h: int | None = None,
+    *,
+    htr_spec: dict | None = None,
 ) -> dict:
     """Synthesize a full-page document scene (e.g. 640x896..896x640) ready for multi-tile slicing."""
     cfg = (config or SynthConfig(composition="auto")).validate()
@@ -5932,7 +6445,7 @@ def generate_full_page(
     min_dim = max(384, cfg.size)
     vis_w = max(vis_w, min_dim)
     vis_h = max(vis_h, min_dim)
-    return _render_scene(cfg, rng, vis_h=vis_h, vis_w=vis_w, composition_resolved=comp_resolved)
+    return _render_scene(cfg, rng, vis_h=vis_h, vis_w=vis_w, composition_resolved=comp_resolved, htr_spec=htr_spec)
 
 
 def slice_page_tiles(
@@ -6146,7 +6659,7 @@ def list_in_the_wild_samples(wild_dir: Path | None = None) -> list[dict[str, obj
             for item in data.get("samples", []):
                 fname = str(item.get("filename", ""))
                 fpath = wdir / fname
-                if fname and fpath.is_file():
+                if fname and fpath.is_file() and fpath.resolve() != REAL_PAGE.resolve():
                     seen_files.add(fname)
                     rec = dict(item)
                     rec["path"] = fpath
@@ -6156,7 +6669,7 @@ def list_in_the_wild_samples(wild_dir: Path | None = None) -> list[dict[str, obj
     for p in sorted(wdir.iterdir()):
         if p.name.startswith("."):
             continue
-        if p.is_file() and p.suffix.lower() in _IMAGE_EXTS and p.name not in seen_files:
+        if p.is_file() and p.suffix.lower() in _IMAGE_EXTS and p.name not in seen_files and p.resolve() != REAL_PAGE.resolve():
             entries.append(
                 {
                     "id": p.stem,

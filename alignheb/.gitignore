@@ -1,0 +1,7 @@
+.jepa/
+
+# Local evaluation datasets and generated annotations.
+/samples/
+
+# Generated benchmark, training, and experiment results.
+/*.json

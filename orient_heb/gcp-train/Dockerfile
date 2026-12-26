@@ -11,7 +11,8 @@ RUN python -c "import timm; timm.create_model('convnextv2_atto', pretrained=True
 WORKDIR /app
 # Keep large static assets in cached layers when only Python changes.
 COPY data /app/data
-COPY hebrew-fonts.zip 0_p1.jpg /app/
+COPY hebrew-fonts.zip /app/
+COPY ink_sep/in_the_wild/0_p1.jpg /app/ink_sep/in_the_wild/0_p1.jpg
 COPY document_synth /app/document_synth
 ARG SOURCE_GIT_SHA=unknown
 LABEL org.opencontainers.image.revision="${SOURCE_GIT_SHA}"

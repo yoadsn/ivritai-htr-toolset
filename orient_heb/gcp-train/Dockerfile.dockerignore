@@ -2,7 +2,9 @@
 !data/
 !data/1241-P*.wptt
 !hebrew-fonts.zip
-!0_p1.jpg
+!ink_sep/
+!ink_sep/in_the_wild/
+!ink_sep/in_the_wild/0_p1.jpg
 !document_synth/
 !document_synth/**
 !orient_heb/

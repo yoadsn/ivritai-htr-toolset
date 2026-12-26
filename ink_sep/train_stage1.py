@@ -35,9 +35,8 @@ from .stage1_data import (
     Stage1BatchDataset,
     build_stage1_val_samples,
 )
-from document_synth.synth import list_in_the_wild_samples
+from document_synth.synth import REAL_PAGE, list_in_the_wild_samples
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
 RUNS_DIR = Path(__file__).resolve().parent / "runs"
 
 
@@ -368,7 +367,7 @@ def train_stage1(args: argparse.Namespace) -> Path:
         exotic_split="holdout",
     )
     wild_samples = list_in_the_wild_samples()
-    real_0p1_path = ROOT_DIR / "0_p1.jpg"
+    real_0p1_path = REAL_PAGE
     print(f"[stage1] Prepared {len(val_samples)} val scenes + {len(wild_samples)} wild pages", flush=True)
 
     # Save run config

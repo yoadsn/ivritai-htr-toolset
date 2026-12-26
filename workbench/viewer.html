@@ -580,6 +580,17 @@
   }
 
   /* ===== Architecture Explorer Styles ===== */
+  .ah-explain { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr)); gap:14px; margin-top:14px }
+  .ah-explain p, .ah-explain li { font-size:13px; line-height:1.55 }
+  .ah-strip { position:relative; width:100%; max-width:640px; margin:8px 0 26px; background:white; border:1px solid var(--line); border-radius:7px }
+  .ah-strip img { width:100%; height:auto; display:block; image-rendering:pixelated }
+  .ah-marker { position:absolute; top:50%; transform:translate(-50%,-50%); border:2px solid; width:clamp(18px,4.2%,28px); height:clamp(18px,72%,52px); border-radius:5px; background:transparent; cursor:pointer }
+  .ah-marker.anchor { border-color:#146b56; background:#146b5620 }
+  .ah-marker.positive { border-color:#146b56; background:#146b5620 }
+  .ah-marker.negative { border-color:#d97706; background:#d9770615 }
+  .ah-marker.masked { border-color:#64748b; border-style:dashed; background:#64748b15 }
+  .ah-formula { background:var(--panel-alt); border:1px solid var(--line); border-radius:7px; padding:10px; font-family:ui-monospace,monospace; font-size:12px; overflow-x:auto }
+  .ah-legend { display:flex; flex-wrap:wrap; gap:10px; font-size:12px; margin:8px 0 }
   .arch-layout {
     display: grid;
     grid-template-columns: minmax(0, 1.45fr) 390px;
@@ -1162,6 +1173,9 @@
     <button type="button" :class="{active: activeTab==='line-cutouts'}" @click="switchTab('line-cutouts')">
       Line Cutouts
     </button>
+    <button type="button" :class="{active: activeTab==='alignheb'}" @click="switchTab('alignheb')">AlignHeb</button>
+    <button type="button" :class="{active: activeTab==='alignheb-synthetic'}" @click="switchTab('alignheb-synthetic')">AlignHeb Synthetic Strip Lab</button>
+    <button type="button" :class="{active: activeTab==='alignheb-experiments'}" @click="switchTab('alignheb-experiments')">AlignHeb Experiments</button>
     <button type="button" :class="{active: activeTab==='orient-train'}" @click="switchTab('orient-train')">
       <span class="pulse-dot" x-show="orientDetail?.status?.effective_state === 'running'"></span>
       Orient Heb Monitor
@@ -1193,6 +1207,15 @@
     <span>Orient Heb · Live Trajectory &amp; Spatial Module Visualizers (α_ink · Margins · Crops · MIL)</span>
   </div>
 </header>
+<div x-show="activeTab==='alignheb'" x-cloak>
+  <iframe title="AlignHeb real preprocessing" src="/alignheb" style="width:100%;height:calc(100vh - 95px);border:0"></iframe>
+</div>
+<div x-show="activeTab==='alignheb-synthetic'" x-cloak>
+  <iframe title="AlignHeb Synthetic Strip Lab" src="/alignheb/synthetic" style="width:100%;height:calc(100vh - 95px);border:0"></iframe>
+</div>
+<div x-show="activeTab==='alignheb-experiments'" x-cloak>
+  <iframe title="AlignHeb Experiments" loading="lazy" src="/alignheb/experiments" style="width:100%;height:calc(100vh - 95px);border:0"></iframe>
+</div>
 
 <div class="page-wrap">
 
@@ -1785,6 +1808,7 @@
         <button type="button" :class="{active: archModelKey==='stage2'}" @click="switchArchModel('stage2')">Stage 2 · InkSep-UNet (Local 9-ch R_lum)</button>
         <button type="button" :class="{active: archModelKey==='orli'}" @click="switchArchModel('orli')">ORLI v6 · R_lum + Multi-Scale Cutout Head (Baselines + α_ink + Viterbi)</button>
         <button type="button" :class="{active: archModelKey==='orient_heb'}" @click="switchArchModel('orient_heb')">Orient Heb · 4-Way Orientation (Glance + Detail)</button>
+        <button type="button" :class="{active: archModelKey==='alignheb'}" @click="switchArchModel('alignheb')">AlignHeb · Paired Strip Encoder</button>
       </div>
       <div style="display:flex;align-items:center;gap:8px">
         <span style="font-size:12px;color:var(--muted)">Inspect shapes for size:</span>
@@ -1813,6 +1837,10 @@
           <button type="button" :class="{active: archInputSize==='768x768'}" @click="loadArch(768, 768)">768×768 (Default)</button>
           <button type="button" :class="{active: archInputSize==='1024x1024'}" @click="loadArch(1024, 1024)">1024×1024 (Hi-Res)</button>
         </div>
+        <div class="seg" x-show="archModelKey==='alignheb'">
+          <button type="button" :class="{active: archInputSize==='32x160'}" @click="loadArch(32, 160)">160×32 (Training)</button>
+          <button type="button" :class="{active: archInputSize==='32x400'}" @click="loadArch(32, 400)">400×32 (Strip)</button>
+        </div>
       </div>
     </div>
 
@@ -1832,7 +1860,7 @@
     <!-- Visual Interactive Architecture Diagram -->
     <div class="card">
       <div class="section-title">
-        <span x-text="archModelKey === 'orient_heb' ? 'Orient Heb · Dual-Stream 4-Way Orientation (Glance Layout + Native-Res Script Detail · Click Any Module)' : (archModelKey === 'orli' ? 'ORLI v6 · Base ORLI + 9-ch R_lum Front-End & Multi-Scale rlum_ms Cutout Head (Click Any Module)' : (archModelKey === 'pipeline' ? 'Strategy 2 End-to-End Pipeline Flow (Click Any Stage)' : (archModelKey === 'stage1' ? 'Stage 1 Whole-Image InkRegionDetector (Click Any Module)' : 'Stage 2 Local InkSep-UNet Dataflow (Click Any Module)')))"></span>
+        <span x-text="archModelKey === 'alignheb' ? 'AlignHeb · Shared Encoder, Training Heads & Inference (Click Any Module)' : (archModelKey === 'orient_heb' ? 'Orient Heb · Dual-Stream 4-Way Orientation (Glance Layout + Native-Res Script Detail · Click Any Module)' : (archModelKey === 'orli' ? 'ORLI v6 · Base ORLI + 9-ch R_lum Front-End & Multi-Scale rlum_ms Cutout Head (Click Any Module)' : (archModelKey === 'pipeline' ? 'Strategy 2 End-to-End Pipeline Flow (Click Any Stage)' : (archModelKey === 'stage1' ? 'Stage 1 Whole-Image InkRegionDetector (Click Any Module)' : 'Stage 2 Local InkSep-UNet Dataflow (Click Any Module)'))))"></span>
         <div style="display:flex;flex-wrap:wrap;gap:10px;font-weight:500;text-transform:none;letter-spacing:0">
           <span><span class="dot" style="background:#146b56"></span> Encoder / Skip</span>
           <span><span class="dot" style="background:#d97706"></span> Gate / ROI</span>
@@ -1895,7 +1923,7 @@
         </div>
       </div>
 
-      <div class="section-title" style="margin-top:12px" x-text="archModelKey === 'orient_heb' ? 'Role in 4-Way Hebrew Orientation' : (archModelKey === 'orli' ? 'Role in Baseline & Order Prediction' : 'Role in Ink Separation')"></div>
+      <div class="section-title" style="margin-top:12px" x-text="archModelKey === 'alignheb' ? 'Role in Paired Alignment' : (archModelKey === 'orient_heb' ? 'Role in 4-Way Hebrew Orientation' : (archModelKey === 'orli' ? 'Role in Baseline & Order Prediction' : 'Role in Ink Separation'))"></div>
       <p style="margin:0 0 10px;font-size:13px" x-text="selectedArchNode?.role"></p>
 
       <div class="section-title">Internal Operations</div>
@@ -1913,6 +1941,63 @@
         <template x-for="conn in connectedArchNodes()" :key="conn.dir + '-' + conn.id">
           <button type="button" class="chip-btn" @click="selectedArchNodeId = conn.id" x-text="(conn.dir === 'in' ? '← ' : '→ ') + conn.short + ' (' + conn.edgeKind + ')'"></button>
         </template>
+      </div>
+    </div>
+  </div>
+
+  <div class="ah-explain" x-show="archModelKey==='alignheb'">
+    <div class="card">
+      <div class="section-title">What the model sees · select an anchor</div>
+      <p>Two genuine generator views of the same synthetic sequence, independently rendered with different training fonts and geometric augmentation. Select a position in View A to see its matching position and competing positions in View B. The image is a strip, not individual character crops.</p>
+      <template x-if="ahExample">
+        <div>
+          <div style="font-size:12px"><strong>View A · anchor</strong> <span x-text="ahExample.views[0].font"></span></div>
+          <div class="ah-strip">
+            <img :src="ahExample.views[0].png" alt="Synthetic handwriting strip, view A">
+            <template x-for="(c, i) in ahExample.characters" :key="'a'+i">
+              <button type="button" class="ah-marker" :class="i===ahAnchor ? 'anchor' : ''"
+                      :style="'left:'+(ahExample.views[0].centers[i]/160*100)+'%'"
+                      :aria-label="'Select anchor '+c+', position '+(i+1)" :aria-pressed="i===ahAnchor"
+                      @click="ahAnchor=i" :title="'Anchor '+c+', position '+(i+1)"></button>
+            </template>
+          </div>
+          <div style="font-size:12px"><strong>View B · comparison</strong> <span x-text="ahExample.views[1].font"></span></div>
+          <div class="ah-strip">
+            <img :src="ahExample.views[1].png" alt="Synthetic handwriting strip, view B">
+            <template x-for="(c, i) in ahExample.characters" :key="'b'+i">
+              <button type="button" class="ah-marker"
+                      :class="i===ahAnchor ? 'positive' : (c===ahExample.characters[ahAnchor] ? 'masked' : 'negative')"
+                      :style="'left:'+(ahExample.views[1].centers[i]/160*100)+'%'"
+                      :aria-label="c+', '+(i===ahAnchor ? 'positive' : (c===ahExample.characters[ahAnchor] ? 'masked same-letter position' : 'negative'))"
+                      :title="c+' · '+(i===ahAnchor ? 'positive' : (c===ahExample.characters[ahAnchor] ? 'masked same letter' : 'negative'))"></button>
+            </template>
+          </div>
+          <div class="ah-legend"><span>🟩 Anchor / positive</span><span>🟧 Different-letter negative</span><span>◌ Dashed: same-letter masked</span></div>
+          <p>Anchor <strong lang="he" x-text="ahExample.characters[ahAnchor]"></strong> at logical position <strong x-text="ahAnchor+1"></strong> matches the corresponding position in the other view. Other positions with that letter are masked, not negatives. The full batch supplies additional negatives. Positions are approximate after shear; rectangles indicate centers, not exact glyph boundaries or receptive fields. The shown strips are before the batch’s gamma and contrast adjustments.</p>
+        </div>
+      </template>
+      <p x-show="ahExampleError" style="color:#b42318" x-text="ahExampleError"></p>
+    </div>
+    <div class="card">
+      <div class="section-title">Training vs inference</div>
+      <div class="seg" role="group" aria-label="Training or inference">
+        <button type="button" :class="{active: ahMode==='training'}" @click="ahMode='training'">Training</button>
+        <button type="button" :class="{active: ahMode==='inference'}" @click="ahMode='inference'">Inference</button>
+      </div>
+      <div x-show="ahMode==='training'">
+      <p><strong>Training objective · supervised synthetic pairs</strong></p>
+      <p>Each step generates <strong>32 pairs × 8 letters</strong>, with a shared random word break. The two views use different handwriting fonts; 92 writer directories train and 20 are held out. Labels and approximate centers come from the renderer—not from real pages. This is not JEPA or SSL.</p>
+      <p><strong>1 · Pool local descriptors.</strong> Each 160×32 view yields 40 frames. A Gaussian-shaped softmax (σ = 2.4 px) pools frames around each synthetic glyph center, producing 256 vectors per view.</p>
+      <p><strong>2 · Contrastive loss.</strong> L2-normalize those vectors; calculate the 256×256 cross-view cosine-similarity matrix divided by temperature 0.09. For row <em>i</em>, the matching index <em>i</em> is positive; nonmatching instances of the same letter are masked. Cross-entropy is averaged in both directions.</p>
+      <div class="ah-formula">L<sub>contrast</sub> = ½ [CE(S, identity) + CE(Sᵀ, identity)]<br>S<sub>ij</sub> = cosine(a<sub>i</sub>, b<sub>j</sub>) / 0.09 · same-letter negatives masked</div>
+      <p><strong>3 · Classification loss.</strong> A linear 64→27 head classifies the <em>unnormalized</em> pooled vectors from both views against known letter labels. The two losses have equal weight:</p>
+      <div class="ah-formula">L<sub>total</sub> = L<sub>contrast</sub> + CE(letter_logits, letter_labels)</div>
+      <p style="color:var(--muted)">The original run used 2,500 AdamW steps on MPS. The model’s 178,595 parameters include the training-only 1,755-parameter letter head.</p>
+      </div>
+      <div x-show="ahMode==='inference'">
+        <p><strong>Dense, unannotated alignment.</strong> Normalize the tight ink height to 24px and pad vertically to 32px. Encode each source cutout independently and the rendered flat transcript once, using the same weights.</p>
+        <p>Normalize the dense 64-dimensional features and reverse their sequence for RTL without mirroring the image. Compare feature distances, then use DTW and seam projection to assign word spans.</p>
+        <p>No glyph centers, character labels, pooling, classifier or loss are used. DTW is not trained. See <a href="/alignheb/experiments?dataset=sinai">real-page cost matrices →</a></p>
       </div>
     </div>
   </div>
@@ -4434,6 +4519,18 @@ const ARCH_LAYOUT_ORLI = {
   orli_cutout_viterbi: { x: 278, y: 666, w: 508, h: 84 },
 };
 
+const ARCH_LAYOUT_ALIGNHEB = {
+  ah_input:    { x: 18, y: 20, w: 225, h: 76 },
+  ah_first:    { x: 292, y: 20, w: 225, h: 76 },
+  ah_middle:   { x: 566, y: 20, w: 225, h: 76 },
+  ah_last:     { x: 566, y: 165, w: 225, h: 76 },
+  ah_collapse: { x: 292, y: 165, w: 225, h: 76 },
+  ah_pool:     { x: 18, y: 165, w: 225, h: 76 },
+  ah_contrast: { x: 18, y: 325, w: 225, h: 76 },
+  ah_letters:  { x: 292, y: 325, w: 225, h: 76 },
+  ah_infer:    { x: 566, y: 325, w: 225, h: 76 },
+};
+
 const ARCH_LAYOUT_ORIENT_HEB = {
   // Left column: Input + Isotropic R_lum Prep + 4-Rot Glance Backbone + Aux α_ink Mask Head
   oh_input:        { x: 16,  y: 20,  w: 218, h: 74 },
@@ -4895,6 +4992,10 @@ function inkSepApp() {
     archModelKey: 'pipeline',
     archInputSize: '1024x768',
     selectedArchNodeId: 'pipe_stage1',
+    ahExample: null,
+    ahExampleError: '',
+    ahAnchor: 0,
+    ahMode: 'training',
 
     // ===== Orient Heb Training Monitor State =====
     orientRuns: [],
@@ -7168,7 +7269,20 @@ function inkSepApp() {
     // ===== Architecture Explorer Methods =====
     async switchArchModel(modelKey) {
       this.archModelKey = modelKey;
-      if (modelKey === 'orient_heb') {
+      if (modelKey === 'alignheb') {
+        await this.loadArch(32, 160, 'alignheb');
+        this.selectedArchNodeId = 'ah_first';
+        if (!this.ahExample) {
+          try {
+            const response = await fetch('/api/alignheb/paired-example');
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            this.ahExample = await response.json();
+            this.ahExampleError = '';
+          } catch (e) {
+            this.ahExampleError = `Could not load the paired example: ${e.message}`;
+          }
+        }
+      } else if (modelKey === 'orient_heb') {
         await this.loadArch(768, 768, 'orient_heb');
         this.selectedArchNodeId = 'oh_fusion';
       } else if (modelKey === 'orli') {
@@ -7202,6 +7316,7 @@ function inkSepApp() {
     },
 
     _activeArchLayout() {
+      if (this.archModelKey === 'alignheb') return ARCH_LAYOUT_ALIGNHEB;
       if (this.archModelKey === 'orient_heb') return ARCH_LAYOUT_ORIENT_HEB;
       if (this.archModelKey === 'orli') return ARCH_LAYOUT_ORLI;
       if (this.archModelKey === 'stage1') return ARCH_LAYOUT_STAGE1;

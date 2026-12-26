@@ -1,0 +1,44 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AlignHeb · Stroke JEPA</title>
+<style>
+body{font:16px/1.5 system-ui;color:#18322d;background:#f3f6f5;max-width:680px;margin:6vh auto;padding:0 16px}
+small{color:#32695f;letter-spacing:.12em}h1{font-size:1.7rem;margin:.3em 0}p{color:#526660}
+section{background:white;border-radius:16px;padding:20px;margin:20px 0}
+.row,#strip{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap}
+button,select{background:white;color:inherit;border:1px solid #bdd2cc;border-radius:9px;font:inherit;padding:8px 12px;cursor:pointer}
+button:hover{border-color:#00826a}button:disabled{cursor:default}
+#strip{gap:0;flex-wrap:nowrap;margin:24px 0}img{display:block;height:clamp(72px,25vw,132px)}
+#hole{background:#e0f2ec;height:clamp(72px,25vw,132px);outline:2px dashed #30977c}
+#choices button{padding:6px;min-width:18%}#choices img{height:clamp(34px,12vw,72px);margin:auto}
+#choices .correct{border:2px solid #04855f;background:#e3f8ef}#choices .guess{box-shadow:0 0 0 2px #597bdd}
+#result{text-align:center;min-height:3em}#next{background:#185e50;color:white}
+</style>
+<small>ALIGNHEB / SINAI · HELD-OUT PAGES</small>
+<h1>Which fragment fits?</h1>
+<p>The model saw only the two sides of the gap. All four candidates come from the same handwritten line. Choose a fragment to reveal the original and the model’s pick.</p>
+<div class="row"><label>Gap <select id="size"><option>8</option><option>16</option><option>24</option><option>32</option></select> px</label><span id="count"></span></div>
+<section><div id="strip"></div><div id="choices" class="row"></div><p id="result" aria-live="polite"></p>
+<div class="row"><button id="reveal">Reveal</button><button id="next">Next example →</button></div></section>
+<p>Green marks the original fragment. Blue marks the model’s choice. These are retrieved crops, not generated pixels.</p>
+<script>
+const items=/*examples*/[], $=id=>document.getElementById(id);
+let index=0,row;
+function show(){
+ const set=items.filter(x=>x.width===Number($('size').value));
+ if(!set.length){$('result').textContent='Run python -m alignheb.jepa_eval and open .jepa/gallery.html.';return}
+ index%=set.length;row=set[index];$('count').textContent=`${index+1} / ${set.length}`;
+ $('strip').innerHTML=`<img src="${row.left}"><div id="hole" style="aspect-ratio:${row.width}/32"></div><img src="${row.right}">`;
+ $('choices').replaceChildren(...row.choices.map((src,i)=>{
+  const b=document.createElement('button');b.innerHTML=`<img src="${src}">${'ABCD'[i]}`;b.onclick=()=>reveal(i);return b;
+ }));
+ $('result').textContent='';$('reveal').disabled=false;
+}
+function reveal(i){
+ $('hole').innerHTML=`<img src="${row.choices[row.actual]}">`;
+ const buttons=$('choices').children;for(const b of buttons)b.disabled=true;
+ buttons[row.actual].classList.add('correct');buttons[row.guess].classList.add('guess');
+ $('result').textContent=`Original: ${'ABCD'[row.actual]} · JEPA: ${'ABCD'[row.guess]}`+(i==null?'':` · You: ${'ABCD'[i]}`);
+ $('reveal').disabled=true;
+}
+$('size').onchange=()=>{index=0;show()};$('reveal').onclick=()=>reveal();$('next').onclick=()=>{index++;show()};show();
+</script></html>

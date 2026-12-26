@@ -11,15 +11,18 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 WEB_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = WEB_ROOT.parent.parent
+WILD_DIR = Path(os.environ.get("DOCUMENT_SYNTH_WILD_DIR", REPO_ROOT / "ink_sep" / "in_the_wild")).expanduser()
+REAL_PAGE = Path(os.environ.get("DOCUMENT_SYNTH_REAL_PAGE", WILD_DIR / "0_p1.jpg")).expanduser()
 
 DEMO_FILES = {
-    "/demo/0_p1.jpg": REPO_ROOT / "0_p1.jpg",
-    "/demo/19_065ab3ac_1_p1.jpg": REPO_ROOT / "ink_sep" / "in_the_wild" / "19_065ab3ac_1_p1.jpg",
+    "/demo/0_p1.jpg": REAL_PAGE,
+    "/demo/19_065ab3ac_1_p1.jpg": WILD_DIR / "19_065ab3ac_1_p1.jpg",
 }
 
 

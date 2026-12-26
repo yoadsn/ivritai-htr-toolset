@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AlignHeb Experiments</title>
+<style>
+:root{font-family:Inter,system-ui,sans-serif;color:#18322d;background:#f4f7f6;font-size:14px}*{box-sizing:border-box}body{margin:0}.page{max-width:1500px;margin:auto;padding:24px}h1{margin:0;font-size:26px;letter-spacing:-.035em}h2{font-size:16px;margin:0}p{line-height:1.5}.muted{color:#647a74}.eyebrow{font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.12em;color:#15806b}.intro{max-width:1100px}.bar,.panel{background:white;border:1px solid #dce7e3;border-radius:12px;padding:16px;margin-top:16px;box-shadow:0 2px 8px #183b3008}.bar{display:flex;align-items:end;gap:14px;flex-wrap:wrap}label{display:grid;gap:5px;font-size:11px;font-weight:700;color:#627770;text-transform:uppercase;letter-spacing:.05em}select,input,button{font:inherit}select,input{border:1px solid #cbdad5;border-radius:7px;padding:8px;background:#fff;color:#18322d}input{width:82px}button{border:1px solid #cbdad5;background:#fff;color:#234b41;border-radius:7px;padding:8px 12px;cursor:pointer;font-weight:650}button:hover{border-color:#16816b}button.primary{background:#137b67;color:white;border-color:#137b67}button:disabled{opacity:.45;cursor:default}.status{font-size:12px;color:#647a74}.error{color:#ad3434}.head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}.grid{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(300px,1fr);gap:16px}.grid>.panel{min-width:0}.table-wrap{overflow:auto}table{border-collapse:collapse;width:100%;font-size:12px;white-space:nowrap}th{text-align:left;color:#748780;font-size:10px;text-transform:uppercase;letter-spacing:.06em}td,th{padding:9px;border-bottom:1px solid #edf2ef}tbody tr{cursor:pointer}tbody tr:hover,tbody tr.selected{background:#eaf7f2}td:first-child{font-weight:700}.tag{display:inline-block;padding:3px 7px;border-radius:5px;background:#e8f5ef;color:#16765d;font-size:11px;font-weight:700}.tag.bad{background:#fff0ee;color:#b43e32}.legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:#667b74}.swatch{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px}.line-list{max-height:650px;overflow:auto}.line{display:grid;grid-template-columns:38px minmax(160px,1fr) minmax(180px,1fr);gap:10px;align-items:center;padding:10px 5px;border-bottom:1px solid #edf2ef;cursor:pointer}.line.active{background:#edf9f5;box-shadow:inset 3px 0 #16816b}.line img{width:100%;max-height:65px;object-fit:contain;object-position:right center;background:#fff}.line small{display:block;color:#72847e;margin-bottom:3px}.words{direction:rtl;text-align:right;line-height:1.9;overflow-wrap:anywhere}.word{padding:1px 2px}.word.changed{background:#fce4b3;color:#744800;border-radius:3px}.word.wrong{border-bottom:2px solid #d55048}.word.changed.wrong{border-bottom:2px solid #d55048}.range{font-size:11px;color:#748780;direction:ltr;text-align:right}.reference{position:relative;overflow:hidden;border:1px solid #e1eae6;background:white;min-height:55px}.reference img{display:block;width:100%;height:auto}.ref-highlight{position:absolute;top:0;bottom:0;background:#19a78733;border:2px solid #13836b;pointer-events:none}.heat{position:relative;width:100%;background:#f7f9f8;border:1px solid #dce7e3}.heat img{display:block;width:100%;height:auto}.heat svg{position:absolute;inset:0;width:100%;height:100%}.heat line,.heat polyline{vector-effect:non-scaling-stroke}.heat .click-seam{cursor:pointer;pointer-events:stroke}.empty{padding:30px;color:#71847e;text-align:center}.footer{font-size:11px;color:#758b82;margin:15px 0}.method-note{font-size:12px;color:#60766f}.nav{display:flex;gap:6px;flex-wrap:wrap}.nowrap{white-space:nowrap}@media(max-width:900px){.grid{grid-template-columns:1fr}.line{grid-template-columns:32px minmax(100px,1fr);}.line>div:last-child{grid-column:2}.page{padding:14px}}
+.bar [hidden]{display:none}.page-overlay{position:relative;max-width:630px;margin:auto}.page-overlay img,.page-overlay svg{display:block;width:100%}.page-overlay svg{position:absolute;inset:0;height:100%}.page-overlay polygon{vector-effect:non-scaling-stroke}.sample-links{display:flex;gap:12px;flex-wrap:wrap}
+.line canvas{display:block;max-width:100%;max-height:52px;width:auto;height:auto;margin:0 0 8px auto;background:white}.font-sample{display:block;max-width:min(100%,420px);padding:5px 9px;background:#f4f7f6;border-radius:6px;font-size:23px;text-align:right;overflow-wrap:anywhere}.font-sample[hidden]{display:none}
+.zoom canvas{display:block;width:100%;height:auto;border:1px solid #dce7e3;background:white;image-rendering:pixelated}.zoom .score{min-height:1.5em;font-variant-numeric:tabular-nums}
+</style></head><body><main class="page">
+<div class="eyebrow">Visual QA</div><h1>AlignHeb experiments</h1><p class="intro muted" id="intro"></p>
+<p><a href="/alignheb/jepa/v2">Open JEPA v2 inspector →</a></p>
+<p><a href="/alignheb/jepa/v3">Open JEPA v3 input comparison →</a></p>
+<p><a href="/alignheb/jepa/v3/trained">Open trained JEPA v3 gallery →</a></p>
+<p><a href="/alignheb/jepa/long">Open held-out JEPA patch retrieval, scale jitter, and pixel gallery →</a></p>
+<div class="bar"><label>Dataset<select id="dataset"><option value="synthetic">Synthetic · seed 42</option><option value="sinai">Sinai · real handwriting</option></select></label>
+<label data-synthetic>Font pairing<select id="pairing"><option value="random">Original random pair</option><option value="same">Same held-out font</option><option value="held">Two held-out fonts</option></select></label>
+<label data-synthetic>Transcript<select id="mode"><option value="substitute">Substitutions</option><option value="edges">Missing page edges</option><option value="insert">Extra words</option><option value="delete">Missing words</option><option value="mixed">Extra + missing</option></select></label>
+<label data-real hidden>Encoder spaces<select id="cap"><option value="0">Original</option><option value="1">Cap blank runs at 18 px</option></select></label>
+<label data-synthetic>Page (1–100)<input id="page" type="number" min="1" max="100" value="1"></label><label data-synthetic>Line length<select id="factor"><option value="1">Short · 1×</option><option value="2.5" selected>Long · 2.5×</option></select></label><label data-synthetic>Substitutions<select id="rate"><option value="0">0%</option><option value="0.1">10%</option><option value="0.2" selected>20%</option><option value="0.3">30%</option></select></label>
+<label data-real hidden>Sinai page<select id="sample"></select></label><label data-real hidden>Cutouts<select id="source"><option value="orli">ORLI detections</option><option value="page">PAGE polygons</option></select></label><label data-real hidden>Reference font<select id="font"></select></label>
+<button class="primary" id="load">Load example</button><span class="status" id="status" role="status"></span></div>
+<p class="font-sample" id="fontpreview" dir="rtl" lang="he" title="First 40 characters in the selected reference font" hidden></p>
+<div id="content" hidden><section class="panel"><div class="head"><div><h2>Method comparison</h2><p class="method-note" id="metricnote"></p></div><span class="tag" id="case"></span></div><div class="table-wrap"><table><thead><tr><th>Method · select to inspect</th><th>Page exact spans</th><th>Page exact boundaries</th><th>Page mean boundary error</th><th>Page word → line</th><th>Aggregate exact spans</th></tr></thead><tbody id="methods"></tbody></table></div><p class="method-note" id="description"></p></section>
+<details class="panel" id="geometry" hidden><summary>Page image, spatial matches and GT downloads</summary><p class="method-note">PAGE annotations are outlined in teal (misses in red). The selected cutout is orange. Matching uses polygon overlap only.</p><div class="sample-links" id="samplelinks"></div><div class="page-overlay" id="overlay"></div><p class="method-note" id="omitted"></p></details>
+<div class="grid"><section class="panel"><div class="head"><div><h2>Line-by-line inspection</h2><p class="method-note">Select a line to link the reference and DTW view. Ranges are zero-based, half-open transcript word indices.</p></div><div class="nav"><button id="prev">← Previous error</button><button id="next">Next error →</button></div></div><div class="legend"><span><i class="swatch" style="background:#fce4b3"></i>Substituted word</span><span><i class="swatch" style="background:#d55048"></i>Wrong line assignment</span><span><i class="swatch" style="background:#16816b"></i>Selected line</span></div><div class="line-list" id="lines"></div></section>
+<section class="panel"><h2>Reference strip <span class="tag" id="selected"></span></h2><p class="method-note">Edited transcript rendered in the reference font, read right to left. Highlight = predicted span of the selected line.</p><div class="reference"><img id="reference" alt="Edited reference strip"><div class="ref-highlight" id="highlight"></div></div><p class="method-note" id="fontinfo"></p><h2>DTW alignment</h2><p class="method-note">Local cost: dark = low, light = high. Reference reading order goes left → right; source reading order goes top → bottom. Teal = actual path, orange = line seams, green band = selected line. Select a seam to inspect its line.</p><div id="heat"></div></section></div><section class="panel zoom"><label style="display:flex;align-items:center"><input id="showzoom" type="checkbox" style="width:auto"> Show selected line close-up</label><div id="zoomarea" hidden><h2>Selected line · visual comparison</h2><p class="method-note">Upright source reads right to left; rendered reference is rotated 90° counterclockwise and reads top to bottom. Matching uses unflipped images. Hover for local cost (JEPA: cosine similarity); cells are equalized solver frames, quantized to 16 bits. Dark means lower cost. Images show approximate frame positions.</p><div id="zoom"></div><p class="score" id="zoomscore" role="status"></p></div></section></div><div class="footer">Controls: equal words splits evenly; characters and rendered widths fit line widths. DTW methods align local ink projection or ink + gradients; neither is a learned recognizer.</div>
+</main><script>
+const $=id=>document.getElementById(id); const names={equal_words:'Equal words',characters:'Characters',rendered_width:'Rendered widths',projection_dtw:'Ink projection DTW',gradient_dtw:'Ink + gradients DTW'};
+const descriptions={equal_words:'Control · Divide the transcript into equal word counts, without looking at image content.',characters:'Control · Partition by character counts to fit the observed line widths.',rendered_width:'Control · Fit observed line widths using word advances rendered in the reference font.',projection_dtw:'Handcrafted local alignment · DTW compares ink projection features across the source and reference strips.',gradient_dtw:'Handcrafted local alignment · DTW compares combined ink and gradient features across the strips.'};
+names.paired_dtw='Paired encoder DTW';
+names.paired_gap='Paired encoder · gaps';
+names.paired_hybrid='Paired DTW + gaps';
+names.jepa_gap='JEPA 84 · concat';
+names.jepa_pool_gap='JEPA 96 · mean pool';
+descriptions.paired_hybrid='Same stretch costs as paired DTW, with explicit gaps. Both gap methods allow skipped runs at the ends and inside the page.';
+descriptions.paired_gap='Same encoder and cost matrix as paired DTW. A cutout with at least 80% skipped source frames can receive an empty span.';
+descriptions.jepa_gap='Frozen JEPA 25k descriptors with gap-aware alignment. A predominantly skipped cutout can receive an empty span.';
+descriptions.jepa_pool_gap='Frozen JEPA 25k mean-pooled descriptors with gap-aware alignment. A predominantly skipped cutout can receive an empty span.';
+document.querySelector('.footer').textContent='All paired methods use the same frozen encoder and cost matrix. Select a gap method to compare its path with the original DTW.';
+descriptions.paired_dtw='Learned on paired Hebrew handwriting fonts · 64 features every 4 pixels, with 39 pixels of context. Dark cells indicate similar descriptors.';
+let data=null, summary=[], method='paired_gap', selected=0, serial=0;
+let previewSerial=0, previewText='', referencePixels=null;
+const previewFaces=new Map();
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const pct=(a,b)=>b?`${(100*a/b).toFixed(1)}%`:'—';
+const fraction=x=>x!=null?pct(x,1):'—';
+const realMode=()=>$('dataset').value==='sinai';
+async function json(url){const r=await fetch(url);const obj=await r.json();if(!r.ok)throw Error(obj.error||`HTTP ${r.status}`);return obj}
+async function previewFont(){
+ const id=++previewSerial, preview=$('fontpreview'), fontId=$('font').value;
+ preview.hidden=!realMode()||!fontId||!previewText;
+ if(preview.hidden)return;
+ preview.textContent='';
+ try{
+  if(!previewFaces.has(fontId)){
+   const face=new FontFace('alignheb-preview-'+fontId,`url(/api/alignheb/font?id=${encodeURIComponent(fontId)})`);
+   previewFaces.set(fontId,face.load().then(loaded=>{document.fonts.add(loaded);return loaded}).catch(e=>{previewFaces.delete(fontId);throw e}));
+  }
+  const face=await previewFaces.get(fontId);
+  if(id!==previewSerial)return;
+  preview.style.fontFamily=face.family;
+  preview.textContent=previewText;
+ }catch{
+  if(id===previewSerial){preview.style.fontFamily='';preview.textContent='Font preview unavailable';}
+ }
+}
+function drawRenderedCutouts(){
+ const image=$('reference');
+ if(!data||!image.complete||!image.naturalWidth||image.getAttribute('src')!==data.reference_png)return;
+ if(referencePixels?.url!==data.reference_png){
+  const buffer=document.createElement('canvas');
+  buffer.width=image.naturalWidth;buffer.height=image.naturalHeight;
+  const ctx=buffer.getContext('2d',{willReadFrequently:true});
+  ctx.drawImage(image,0,0);
+  const {data:pixels}=ctx.getImageData(0,0,buffer.width,buffer.height);
+  let top=buffer.height,bottom=-1;
+  for(let y=0;y<buffer.height;y++){
+   for(let x=0;x<buffer.width;x++){
+    if(pixels[4*(y*buffer.width+x)]<245){top=Math.min(top,y);bottom=y;break;}
+   }
+  }
+  referencePixels={url:data.reference_png,top:bottom<0?0:Math.max(0,top-2),
+   bottom:bottom<0?buffer.height:Math.min(buffer.height,bottom+3)};
+ }
+ const {top,bottom}=referencePixels;
+ const spans=data.results[method].spans;
+ document.querySelectorAll('[data-rendered-line]').forEach(canvas=>{
+  const [a,b]=spans[Number(canvas.dataset.renderedLine)];
+  if(a===b){canvas.style.display='none';canvas.previousElementSibling.textContent='Skipped · no matching text';return}
+  const left=Math.round((1-data.word_ranges[b-1][1])*image.naturalWidth);
+  const right=Math.round((1-data.word_ranges[a][0])*image.naturalWidth);
+  canvas.width=Math.max(1,right-left);canvas.height=bottom-top;
+  canvas.getContext('2d').drawImage(image,left,top,canvas.width,canvas.height,0,0,canvas.width,canvas.height);
+ });
+}
+async function load(){
+ const real=realMode(), p=Number($('page').value);
+ if(!real&&(!Number.isInteger(p)||p<1||p>100)){$('status').textContent='Choose a page from 1 to 100.';$('status').className='status error';return}
+ const id=++serial;
+ $('status').className='status';$('status').textContent=real?'Loading Sinai page and aligning cutouts…':'Generating example…';
+ $('load').disabled=true;$('content').hidden=true;data=null;
+ try{
+  if(real&&!$('sample').options.length){
+   const catalog=await json('/api/alignheb/sinai');
+   if(id!==serial)return;
+   if(!catalog.samples.length)throw Error('No Sinai image and XML pairs found');
+   $('sample').replaceChildren(...catalog.samples.map(s=>new Option(s,s)));
+   const requested=query.get('sample');
+   if(catalog.samples.includes(requested))$('sample').value=requested;
+   $('font').replaceChildren(...catalog.fonts.map(f=>new Option(f.label,f.id)));
+  }
+  const params=real?{sample:$('sample').value,source:$('source').value,font:$('font').value,cap:$('cap').value}:
+   {seed:'42',page_index:String(p-1),line_width_factor:$('factor').value,rate:$('mode').value==='substitute'?$('rate').value:'0',pairing:$('pairing').value,mode:$('mode').value};
+  const obj=await json('/api/alignheb/'+(real?'sinai':'experiment')+'?'+new URLSearchParams(params));
+  if(id!==serial)return;
+  data=obj;selected=0;$('content').hidden=false;$('status').textContent='';
+  previewText=real?Array.from(obj.annotations.map(line=>line.text).join(' ').trim()).slice(0,40).join(''):'';
+  previewFont();render();
+ }catch(e){if(id===serial){$('status').textContent='Could not load experiment: '+e.message;$('status').className='status error'}}
+ finally{if(id===serial)$('load').disabled=false}
+}
+function datasetChanged(){
+ const real=realMode();
+ document.querySelectorAll('[data-real]').forEach(el=>el.hidden=!real);
+ document.querySelectorAll('[data-synthetic]').forEach(el=>el.hidden=real);
+ previewText='';previewFont();
+ $('intro').textContent=real?'Align manuscript cutouts to the flat PAGE transcription using a handwriting font. ORLI cutouts test the full pipeline; PAGE polygons bypass detection. Punctuation and non-Hebrew characters are omitted from the rendered reference.':
+ 'Compare the original random pairs or use the same source with one or two held-out handwriting fonts. Pages 1–20 cover all held-out writers. Substitutions preserve word positions.';
+ load();
+}
+function lineError(i){
+ const [a,b]=data.results[method].spans[i], truth=data.gt_spans[i];
+ if(!truth)return true;
+ if(!data.origins)return a!==truth[0]||b!==truth[1];
+ return data.origins.some((original,j)=>original!=null&&
+  ((j>=a&&j<b)!==(original>=truth[0]&&original<truth[1])));
+}
+function render(){
+ if(!data)return;
+ if(!data.results[method])method='projection_dtw';
+ const result=data.results[method], spans=result.spans, changed=new Set(data.changed_indices), real=data.dataset==='sinai';
+ $('geometry').hidden=!real;
+ $('case').textContent=real?`${data.sample.split('_')[0]} · ${data.cutout_source.toUpperCase()} · ${result.counts.lines}/${data.annotations.length} PAGE lines matched`:
+  `Page ${data.page_index+1} / 100 · seed ${data.seed} · ${data.origins?data.mode:Number(data.rate)*100+'% edits'}`;
+ const deleted=new Set(data.deleted);
+ document.querySelector('.legend').firstElementChild.lastChild.textContent=data.origins?'Inserted / deleted word':'Substituted word';
+ $('metricnote').textContent=real?
+  `Scores cover matched cutouts only (${data.lines.length-result.counts.lines} unmatched usable cutouts; ${data.missed_annotations.length} unmatched PAGE lines). Boundary scores require adjacent matches. The aligner receives the full transcript and all usable cutouts.`:
+  data.origins?`${data.origins.filter(x=>x==null).length} inserted, ${deleted.size} deleted. Only surviving original words count. Predicted ranges index the edited transcript; GT ranges index the original.`:
+  data.pairing==='random'?'Aggregate exact span is the original 100-page seed-42 batch at the selected length and substitution rate.':
+  'Both fonts were excluded from training. Switch pairing and reload to compare the same source page against another rendering.';
+ $('description').textContent=descriptions[method];
+ $('methods').innerHTML=Object.keys(data.results).map(key=>{const c=data.results[key].counts;const agg=!data.origins&&data.pairing==='random'&&summary.find(x=>Number(x.line_width_factor)===Number(data.line_width_factor)&&Number(x.rate)===Number(data.rate)&&x.method===key);return `<tr data-method="${key}" class="${key===method?'selected':''}"><td>${names[key]}</td><td>${pct(c.exact_spans,c.lines)}</td><td>${pct(c.exact_boundaries,c.boundaries)}</td><td>${c.boundaries?(c.boundary_abs_error_sum/c.boundaries).toFixed(2)+' words':'—'}</td><td>${pct(c.correct_words,c.words)}</td><td>${agg?fraction(agg.exact_span_accuracy)+' <span class="muted">('+esc(agg.pages)+' pages)</span>':'—'}</td></tr>`}).join('');
+ document.querySelectorAll('[data-method]').forEach(el=>el.onclick=()=>{method=el.dataset.method;$('status').textContent='';render()});
+ $('lines').innerHTML=data.lines.map((line,i)=>{
+  const [a,b]=spans[i], truth=data.gt_spans[i], [ga,gb]=truth??[0,0];
+  const bad=lineError(i);
+  const match=data.matches?.[i];
+  const annotation=match?data.annotations[match.page_index]:null;
+  const words=data.transcript.slice(a,b).map((w,j)=>{
+   const n=a+j, origin=data.origins?data.origins[n]:n;
+   const title=origin==null?'Inserted':changed.has(n)?`Substitution: ${data.words[n]} → ${w}`:'Original word '+origin;
+   return `<span class="word ${changed.has(n)||origin==null?'changed':''} ${truth&&origin!=null&&(origin<ga||origin>=gb)?'wrong':''}" title="${esc(title)}">${esc(w)}</span>`;
+  }).join(' ');
+  const gtText=real?esc(annotation?.text??''):data.words.slice(ga,gb).map((w,j)=>`<span class="word ${changed.has(ga+j)||deleted.has(ga+j)?'changed':''}">${esc(w)}</span>`).join(' ');
+  const gtRange=truth?`[${ga}, ${gb})`:'unmatched';
+  const anchor=annotation?` · ${esc(annotation.id)}${data.cutout_source==='orli'?' · IoU '+pct(match.iou,1):''}`:'';
+  return `<div class="line ${i===selected?'active':''}" data-line="${i}" role="button" tabindex="0" aria-label="Select line ${i+1}"><div><strong>${i+1}</strong><br><span class="tag ${bad||!truth?'bad':''}">${!truth?'Unmatched':bad?'Error':'Exact'}</span></div><div><small>Rendered match</small><canvas data-rendered-line="${i}" width="1" height="1" role="img" aria-label="Rendered prediction for line ${i+1}"></canvas><small>Source cutout · ${esc(line.width)} px ink${anchor}</small><img src="${esc(line.png)}" alt="Source line ${i+1}"></div><div><small>Predicted transcript</small><div class="words" lang="he">${words||'∅'}</div><div class="range">Pred [${a}, ${b}) · GT ${gtRange}</div><small>Ground truth · original text</small><div class="words" lang="he">${gtText||'—'}</div></div></div>`;
+ }).join('');
+ document.querySelectorAll('[data-line]').forEach(el=>{el.onclick=()=>selectLine(+el.dataset.line);el.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();selectLine(+el.dataset.line)}}});
+ if($('reference').getAttribute('src')!==data.reference_png)$('reference').src=data.reference_png;
+ drawRenderedCutouts();
+ const [a,b]=spans[selected], start=data.word_ranges[a]?.[0]??0, end=a===b?start:data.word_ranges[b-1]?.[1]??start;$('highlight').hidden=a===b;$('highlight').style.right=(100*start)+'%';$('highlight').style.width=(100*(end-start))+'%';$('selected').textContent=`Line ${selected+1} · ${a===b?'Skipped':`[${a}, ${b})`}`;$('fontinfo').textContent=`Source: ${data.source_font} · Reference: ${data.reference_font}${data.ink_source?' · '+data.ink_source:''}`;renderHeat(result);
+  renderZoom(result);
+  if(real)renderGeometry();
+}
+function renderGeometry(){
+ const file=suffix=>'/api/alignheb/sinai/file?'+new URLSearchParams({sample:data.sample,suffix});
+ $('samplelinks').innerHTML=[['.jpg','Original JPG'],['.txt','GT text'],['.json','GT polygons + text'],['.orli.json','ORLI match export']]
+  .map(([suffix,label])=>`<a href="${esc(file(suffix))}" download="${esc(data.sample+suffix)}">${label}</a>`).join('');
+ const poly=(line,stroke)=>`<polygon points="${line.polygon_px.map(p=>p.join(',')).join(' ')}" fill="none" stroke="${stroke}" stroke-width="2"/>`;
+ const missed=new Set(data.missed_annotations);
+ $('overlay').innerHTML=`<img src="${esc(file('.jpg'))}" alt="Sinai source page"><svg viewBox="0 0 ${data.page_size.join(' ')}" aria-label="PAGE lines and selected cutout">${data.annotations.map((line,i)=>poly(line,missed.has(i)?'#d55048':'#00b998')).join('')}${poly(data.lines[selected],'#ff9d22')}</svg>`;
+ $('omitted').textContent=data.omitted_tokens.length?'Tokens omitted from Hebrew-only reference: '+data.omitted_tokens.map(x=>`${x.token} (${x.line_id})`).join(', '):'All original tokens contribute Hebrew letters to the reference.';
+}
+function selectLine(i){selected=i;render()}
+function renderZoom(result){
+  const host=$('zoom'), score=$('zoomscore'), info=result.closeup;
+  $('zoomarea').hidden=!$('showzoom').checked;
+  if(!$('showzoom').checked){host.innerHTML='';score.textContent='';return}
+  score.textContent='';
+  if(!info){host.innerHTML='<div class="empty">Select a visual alignment method to inspect its local costs.</div>';return}
+ const z=info.lines[selected], w=z.x1-z.x0, h=z.y1-z.y0;
+ if(!w||!h){host.innerHTML='<div class="empty">No rendered frames in this neighborhood (skipped spans).</div>';return}
+  const diagnostic=info.diagnostic?'Diagnostic: ink projection DTW local cost. This control does not use visual similarity to choose its spans.':'Local costs used by the selected visual aligner.';
+  host.innerHTML=`<p class="method-note">${diagnostic}</p><canvas width="1000" height="1680" role="img" aria-label="Zoomed alignment cost matrix with source and reference axes"></canvas>`;
+  const canvas=host.querySelector('canvas'), ctx=canvas.getContext('2d'), x=100,y=110,mw=880,mh=1550;
+ const raw=atob(z.cost_u16), values=new Uint16Array(w*h);
+ for(let i=0;i<values.length;i++)values[i]=raw.charCodeAt(2*i)|(raw.charCodeAt(2*i+1)<<8);
+ // The wire format is [source, reference]; display its transpose so the
+ // rendered reference reads down the vertical axis.
+ const pixels=document.createElement('canvas');pixels.width=h;pixels.height=w;
+ const pc=pixels.getContext('2d'), im=pc.createImageData(h,w);
+ for(let row=0;row<h;row++)for(let col=0;col<w;col++){
+  const v=Math.round(values[row*w+col]/65535*255);
+   im.data.set([v,v,v,255],(col*h+(h-1-row))*4);
+ }
+ pc.putImageData(im,0,0);ctx.imageSmoothingEnabled=false;ctx.drawImage(pixels,x,y,mw,mh);
+ const spans=result.spans;
+ for(let i=Math.max(0,selected-1);i<=Math.min(spans.length-1,selected+1);i++){
+  const [a,b]=spans[i], l=(result.word_edges[a]*info.size-z.x0)/w, r=(result.word_edges[b]*info.size-z.x0)/w;
+  ctx.strokeStyle=i===selected?'#00a783':'#e99a3f';ctx.lineWidth=i===selected?3:1;
+  ctx.strokeRect(x,y+l*mh,mw,Math.max(0,(r-l)*mh));
+  ctx.fillStyle='#234b41';ctx.font='13px sans-serif';ctx.textAlign='left';
+  ctx.fillText(`${i===selected?'Current':i<selected?'Previous':'Following'} · ${a===b?'skipped':`[${a}, ${b})`}`,x+5,y+(l+r)*mh/2);
+ }
+ const ref=$('reference'), bbox=info.reference_bbox;
+ if(ref.complete&&ref.naturalWidth&&ref.getAttribute('src')===data.reference_png){
+  const left=bbox[2]-(z.x1/info.size)*(bbox[2]-bbox[0]), right=bbox[2]-(z.x0/info.size)*(bbox[2]-bbox[0]);
+  ctx.save();ctx.translate(x-8,y);ctx.rotate(-Math.PI/2);
+  ctx.drawImage(ref,left,bbox[1],right-left,bbox[3]-bbox[1],-mh,-70,mh,70);ctx.restore();
+ }
+ const src=new Image();src.onload=()=>{
+  if(!canvas.isConnected)return;
+  const c=document.createElement('canvas');c.width=src.naturalWidth;c.height=src.naturalHeight;
+  const sc=c.getContext('2d',{willReadFrequently:true});sc.drawImage(src,0,0);
+  const p=sc.getImageData(0,0,c.width,c.height).data;let l=c.width,r=-1,t=c.height,b=-1;
+  for(let yy=0;yy<c.height;yy++)for(let xx=0;xx<c.width;xx++)if(p[4*(yy*c.width+xx)]<255){l=Math.min(l,xx);r=Math.max(r,xx);t=Math.min(t,yy);b=Math.max(b,yy)}
+  if(r<l)return;
+  const seam0=result.seams[selected-1]??0,seam1=result.seams[selected]??1;
+  const left=x+(seam0*info.size-z.y0)/h*mw, right=x+(seam1*info.size-z.y0)/h*mw;
+   ctx.drawImage(src,l,t,r-l+1,b-t+1,x+mw-(right-x),y-73,right-left,65);
+ };
+ src.src=data.lines[selected].png;
+ canvas.onmousemove=e=>{
+  const box=canvas.getBoundingClientRect(), px=(e.clientX-box.left)*canvas.width/box.width, py=(e.clientY-box.top)*canvas.height/box.height;
+   const row=h-1-Math.floor((px-x)/mw*h),col=Math.floor((py-y)/mh*w);
+   const cost=values[row*w+col]/65535*info.cost_scale;
+   score.textContent=px>=x&&px<x+mw&&col>=0&&col<w&&row>=0&&row<h?`Source frame ${z.y0+row}, rendered frame ${z.x0+col} · ${info.diagnostic?'projection diagnostic · ':''}${info.metric==='cosine'?'cosine similarity ≈ '+(1-cost).toFixed(4):'mean squared feature distance ≈ '+cost.toFixed(5)}`:'';
+ };
+ canvas.onmouseleave=()=>score.textContent='';
+ if(info.capped_source)score.textContent='Source blank runs were capped for encoding; the source picture is not spatially exact.';
+}
+function renderHeat(result){
+ if(!result.heatmap_png){$('heat').innerHTML='<div class="empty">Choose a visual method to inspect its cost matrix and path.</div>';return}
+ const y0=result.seams[selected-1]??0,y1=result.seams[selected]??1;
+ const point=([x,y])=>`${x*1000},${y*1000}`;
+ const pts=result.path.map(point).join(' ');
+ const seams=result.seams.map((y,i)=>`<line x1="0" x2="1000" y1="${y*1000}" y2="${y*1000}" stroke="#ef922e" stroke-width="1.5" stroke-dasharray="5 4"/><line class="click-seam" data-seam="${i}" x1="0" x2="1000" y1="${y*1000}" y2="${y*1000}" stroke="transparent" stroke-width="12"/>`).join('');
+ const edges=result.word_edges.map(x=>`<line x1="${x*1000}" x2="${x*1000}" y1="0" y2="1000" stroke="#fff" opacity=".15" stroke-width="0.5"/>`).join('');
+ let baseline='',gaps='',legend='';
+ if(['paired_gap','paired_hybrid','jepa_gap','jepa_pool_gap'].includes(method)){
+  if(!['jepa_gap','jepa_pool_gap'].includes(method))baseline=`<polyline points="${data.results.paired_dtw.path.map(point).join(' ')}" fill="none" stroke="#fff" stroke-dasharray="6 4" stroke-width="3"/>`;
+  const skips=['',''];
+  for(let i=1;i<result.path.length;i++){
+   const a=result.path[i-1],b=result.path[i];
+   for(let axis=0;axis<2;axis++)if(a[axis]===b[axis])skips[axis]+=`M${point(a)}L${point(b)}`;
+  }
+  gaps=skips.map((d,i)=>`<path d="${d}" stroke="${i?'#385bff':'#df216e'}" stroke-width="5"/>`).join('');
+  legend=`<p class="method-note">${baseline?'Dashed white: original DTW. ':''}Pink: skipped source frames. Blue: skipped reference frames. Skips can reflect spacing as well as missing text.</p>`;
+ }
+ $('heat').innerHTML=`${legend}<div class="heat"><img src="${esc(result.heatmap_png)}" alt="Local matching cost heatmap"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-label="Alignment path and source seams"><rect x="0" y="${y0*1000}" width="1000" height="${(y1-y0)*1000}" fill="#17ae84" opacity=".18"/>${edges}${baseline}<polyline points="${pts}" fill="none" stroke="#00b998" stroke-width="3"/>${gaps}${seams}</svg></div>`;
+ document.querySelectorAll('[data-seam]').forEach(el=>el.onclick=()=>selectLine(+el.dataset.seam));
+}
+function jump(dir){if(!data)return;const s=data.results[method].spans,errors=s.map((x,i)=>lineError(i)?i:-1).filter(i=>i>=0);if(!errors.length){$('status').textContent='No boundary errors for this method on this page.';return}const found=dir>0?errors.find(i=>i>selected):[...errors].reverse().find(i=>i<selected);selectLine(found??(dir>0?errors[0]:errors[errors.length-1]));document.querySelector('.line.active')?.scrollIntoView({block:'nearest'})}
+$('load').onclick=load;$('dataset').onchange=datasetChanged;$('prev').onclick=()=>jump(-1);$('next').onclick=()=>jump(1);$('page').onkeydown=e=>{if(e.key==='Enter')load()};fetch('/api/alignheb/experiment-summary').then(r=>r.ok?r.json():[]).then(x=>{summary=Array.isArray(x)?x:[];render()}).catch(()=>{});
+if(new URLSearchParams(location.search).get('dataset')==='sinai')$('dataset').value='sinai';
+const pairing=new URLSearchParams(location.search).get('pairing');
+if(['same','held'].includes(pairing))$('pairing').value=pairing;
+const query=new URLSearchParams(location.search);
+  if(['paired_dtw','paired_gap','paired_hybrid','jepa_gap','jepa_pool_gap'].includes(query.get('method')))method=query.get('method');
+if(['edges','insert','delete','mixed'].includes(query.get('mode')))$('mode').value=query.get('mode');
+$('mode').onchange=()=>{$('rate').disabled=$('mode').value!=='substitute'};
+$('mode').onchange();
+$('reference').onload=()=>{drawRenderedCutouts();if(data)renderZoom(data.results[method])};
+$('font').onchange=previewFont;
+$('showzoom').onchange=()=>{if(data)renderZoom(data.results[method])};
+datasetChanged();
+</script></body></html>

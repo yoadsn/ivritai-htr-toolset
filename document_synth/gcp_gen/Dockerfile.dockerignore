@@ -1,0 +1,14 @@
+*
+!hebrew-fonts.zip
+!document_synth/
+!document_synth/*.py
+!document_synth/*.txt
+!document_synth/textures/
+!document_synth/textures/**
+!document_synth/fonts/
+!document_synth/fonts/**
+!document_synth/gcp_gen/
+!document_synth/gcp_gen/*.py
+**/__pycache__/
+**/*.pyc
+document_synth/test_*.py
