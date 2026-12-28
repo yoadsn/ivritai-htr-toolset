@@ -2267,9 +2267,11 @@
             <option value="full_line">Entire line deleted</option>
             <option value="overcrop">Line overcrop</option>
             <option value="mixed_token">Hebrew letters + digits</option>
+            <option value="disfluency">Handwriting disfluencies</option>
+            <option value="text_source">Text source</option>
           </select>
         </div>
-        <div class="field" x-show="!['overcrop', 'mixed_token'].includes(htrCfg.case)">
+        <div class="field" x-show="!['overcrop', 'mixed_token', 'disfluency', 'text_source'].includes(htrCfg.case)">
           <label for="htr-style">Pen mark</label>
           <select id="htr-style" x-model="htrCfg.style" :disabled="htrBusy || htrSaving" @change="loadHtrArtifact()">
             <option value="auto">Mixed</option>
@@ -2291,6 +2293,34 @@
             <option value="right">Right edge</option>
           </select>
         </div>
+        <div class="field" x-show="htrCfg.case === 'disfluency'">
+          <label for="htr-disfluency">Correction</label>
+          <select id="htr-disfluency" x-model="htrCfg.disfluency_mode" :disabled="htrBusy || htrSaving"
+                  @change="loadHtrArtifact()">
+            <option value="mixed">Mixed corrections</option>
+            <template x-for="(label, mode) in htrDisfluencyLabels" :key="mode">
+              <option :value="mode" x-text="label"></option>
+            </template>
+          </select>
+        </div>
+        <div class="field" x-show="htrCfg.case === 'disfluency' && (htrCfg.disfluency_mode === 'mixed' || htrCfg.disfluency_mode.startsWith('overwrite_'))">
+          <label for="htr-overwrite-face">Overwrite letterform</label>
+          <select id="htr-overwrite-face" x-model="htrCfg.overwrite_face" :disabled="htrBusy || htrSaving"
+                  @change="loadHtrArtifact()">
+            <option value="mixed">Mixed · 50% alternate per letter</option>
+            <option value="same">Same handwriting font</option>
+            <option value="alternate">Alternate handwriting font</option>
+          </select>
+        </div>
+        <form x-show="htrCfg.case === 'text_source'" @submit.prevent="loadHtrArtifact()">
+          <div class="field">
+            <label for="htr-source-paths">Text source paths</label>
+            <textarea id="htr-source-paths" x-model="htrSourcePaths" rows="4" dir="ltr"
+                      :disabled="htrBusy || htrSaving" aria-describedby="htr-source-help"></textarea>
+            <small id="htr-source-help">One UTF-8 file path per line, relative to the repository root or absolute. Each page reads forward from one starting point.</small>
+          </div>
+          <button type="submit" class="btn" :disabled="htrBusy || htrSaving">Preview sources</button>
+        </form>
         <div class="seed-row">
           <label for="htr-seed">Seed</label>
           <input id="htr-seed" type="number" min="0" max="2147483647" x-model.number="htrCfg.seed"
@@ -2313,6 +2343,9 @@
               </select>
             </div>
             <div class="field">
+              <template x-if="htrLine.disfluency">
+                <p style="font-size:12px;color:var(--muted)" x-text="htrLineLabel(htrLine)"></p>
+              </template>
               <label for="htr-note">What should change?</label>
               <textarea id="htr-note" x-model="htrNote" maxlength="4000" rows="9"
                         placeholder="Stroke shape, pressure, spacing, placement, or transcript…"></textarea>
@@ -2343,6 +2376,9 @@
               <div dir="rtl" lang="he" style="font-size:1.25em" x-text="htrLine.text"></div>
             </template>
             <template x-if="htrLine.text === ''"><code>""</code></template>
+            <template x-if="htrLine.text_source">
+              <p style="font-size:12px;color:var(--muted)">Source: <bdi x-text="htrLine.text_source"></bdi></p>
+            </template>
             <template x-if="htrLine.mixed_token">
               <p style="font-size:12px;color:var(--muted)">
                 <span x-text="labelize(htrLine.mixed_token.kind)"></span>:
@@ -2354,6 +2390,25 @@
                 Deleted ink: <bdi lang="he" x-text="htrLine.artifact.deleted"></bdi>
                 <template x-if="htrLine.artifact.replacement !== ''">
                   <span> · Read above: <bdi lang="he" x-text="htrLine.artifact.replacement"></bdi></span>
+                </template>
+              </p>
+            </template>
+            <template x-if="htrLine.disfluency">
+              <p style="font-size:12px;color:var(--muted)">
+                <strong x-text="htrDisfluencyLabels[htrLine.disfluency.mode]"></strong>
+                · Word <bdi lang="he" dir="rtl" x-text="htrLine.disfluency.word"></bdi>
+                · Corrected ink <bdi lang="he" dir="rtl" x-text="htrLine.disfluency.intended"></bdi>
+                · Letter <span x-text="htrLine.disfluency.letter_index + 1"></span> from the right
+                <template x-if="htrLine.disfluency.abandoned">
+                  <span> · Earlier attempt <bdi lang="he" dir="rtl" x-text="htrLine.disfluency.abandoned"></bdi></span>
+                </template>
+                <template x-if="htrLine.disfluency.overwrite_font">
+                  <span>
+                    · Alternate form: <bdi x-text="htrLine.disfluency.overwrite_font"></bdi>
+                    <template x-if="htrLine.disfluency.alternate_letter_indices?.length">
+                      <span> (<bdi lang="he" dir="rtl" x-text="htrLine.disfluency.alternate_letter_indices.map(i => htrLine.disfluency.word[i]).join('')"></bdi>)</span>
+                    </template>
+                  </span>
                 </template>
               </p>
             </template>
@@ -5069,6 +5124,8 @@ function renderOrliOverlayCanvas(result, opts) {
 }
 
 function inkSepApp() {
+  const query = new URLSearchParams(location.search);
+  const htrSeed = query.get('seed');
   return {
     activeTab: 'train',
 
@@ -5174,8 +5231,22 @@ function inkSepApp() {
 
     // ===== Synth Lab State (Stage 2 Patches + Stage 1 Full-Page Dataset) =====
     synthDataset: 'stage1',
-    htrCfg: { seed: 44, case: ['overcrop', 'mixed_token'].find(mode => new URLSearchParams(location.search).get('htr') === mode) || 'mixed',
-      style: 'auto', crop_mode: 'mixed' },
+    htrCfg: {
+      seed: htrSeed !== null && /^\d{1,10}$/.test(htrSeed) && Number(htrSeed) < 2**31 ? Number(htrSeed) : 44,
+      case: ['overcrop', 'mixed_token', 'disfluency', 'text_source'].includes(query.get('htr')) ? query.get('htr') : 'mixed',
+      style: 'auto', crop_mode: 'mixed', disfluency_mode: query.get('correction') || 'mixed', overwrite_face: 'mixed',
+    },
+    htrDisfluencyLabels: {
+      squeezed_letter: 'Skipped letter · squeezed in',
+      overwrite_letter: 'Overwrite · one letter',
+      overwrite_run: 'Overwrite · several letters',
+      overwrite_false_stroke: 'Overwrite · abandoned stroke',
+      retouch: 'Retouch · part of a letter',
+      reink_letter: 'Retrace / re-ink · one letter',
+      reink_letters: 'Retrace / re-ink · several letters',
+      reink_word: 'Retrace / re-ink · whole word',
+    },
+    htrSourcePaths: 'data/heb-text-sources/2073683.sentences.txt',
     htrSample: null,
     htrLineIndex: 0,
     htrShowOutline: false,
@@ -6158,6 +6229,8 @@ function inkSepApp() {
       const prefix = 'Line ' + line.number + ' · ';
       if (line.overcrop) return prefix + labelize(line.overcrop.mode) + ' overcrop';
       if (line.mixed_token) return prefix + labelize(line.mixed_token.kind);
+      if (line.disfluency) return prefix + this.htrDisfluencyLabels[line.disfluency.mode];
+      if (line.text_source) return prefix + line.text_source;
       return prefix + labelize(line.artifact.case) + ' · ' + labelize(line.artifact.style);
     },
 
@@ -6179,13 +6252,20 @@ function inkSepApp() {
       this.htrError = '';
       this.htrMessage = '';
       try {
-        const res = await fetch('/api/htr_artifact_preview?' + new URLSearchParams(this.htrCfg));
+        const res = this.htrCfg.case === 'text_source'
+          ? await fetch('/api/htr_text_source_preview', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ seed: this.htrCfg.seed, paths: this.htrSourcePaths.split(/\r?\n/) }),
+            })
+          : await fetch('/api/htr_artifact_preview?' + new URLSearchParams(this.htrCfg));
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Could not generate a sample.');
         this.htrLineIndex = 0;
         this.htrSample = data;
         this.htrNote = '';
       } catch (err) {
+        if (this.htrCfg.case === 'text_source') this.htrSample = null;
         this.htrError = err.message;
       } finally {
         this.htrBusy = false;

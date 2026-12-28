@@ -50,6 +50,68 @@ def imported_names(path: Path) -> set[str]:
 
 
 class TestRepoBoundaries(unittest.TestCase):
+    def test_htr_overwrite_preview_keeps_intended_text_and_saves_review(self):
+        query = {"case": ["disfluency"], "disfluency_mode": ["overwrite_run"], "seed": ["44"]}
+        mixed = viewer.build_htr_artifact_preview(query)
+        same = viewer.build_htr_artifact_preview({**query, "overwrite_face": ["same"]})
+        alternate = viewer.build_htr_artifact_preview({**query, "overwrite_face": ["alternate"]})
+        self.assertEqual(mixed["config"]["overwrite_face"], "mixed")
+        self.assertEqual(mixed["transcript"], same["transcript"])
+        self.assertTrue(any(
+            0 < len(row["disfluency"]["alternate_letter_indices"]) < len(row["disfluency"]["intended"])
+            for row in mixed["lines"]
+        ))
+        self.assertEqual(same["transcript"], alternate["transcript"])
+        self.assertNotEqual(same["page_image"], alternate["page_image"])
+        line = alternate["lines"][0]
+        edit = line["disfluency"]
+        self.assertEqual(edit["mode"], "overwrite_run")
+        self.assertTrue(edit["overwrite_font"])
+        self.assertEqual(line["text"].split()[edit["word_index"]], edit["word"])
+        start = edit["letter_index"]
+        self.assertEqual(edit["alternate_letter_indices"], list(range(start, start + len(edit["intended"]))))
+        self.assertEqual(edit["word"][start:start + len(edit["abandoned"])], edit["intended"])
+        self.assertNotEqual(edit["intended"], edit["abandoned"])
+        self.assertIn(line["text"], alternate["transcript"].splitlines())
+        with tempfile.TemporaryDirectory() as directory:
+            record = viewer.save_htr_feedback({
+                "scope": "line", "note": "Earlier stroke too strong",
+                "config": alternate["config"], "resolved": alternate["resolved"],
+                "page_text": alternate["transcript"], "page_image": alternate["page_image"],
+                "line_image": line["image"], "line": {key: line[key] for key in ("number", "text", "disfluency")},
+            }, Path(directory))
+            saved = viewer.list_htr_feedback(Path(directory))[0]
+            self.assertEqual(saved, record)
+            self.assertEqual(saved["line"]["disfluency"], edit)
+            self.assertTrue((Path(directory) / record["id"] / "line.png").is_file())
+
+    def test_htr_text_source_preview_wraps_one_contiguous_passage(self):
+        sentences = (
+            "אחרי הגשם הילדים מצאו שלולית גדולה ליד הכניסה והתעכבו שם כי רצו לראות "
+            "איך השתקפות העננים זזה לאט על פני המים כשעברה רוח קלה.",
+            "לאחר מכן הם המשיכו יחד בדרך לבית הספר.",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            sources = {
+                "first.txt": sentences,
+                "second.txt": ("בבוקר פתחה החנות והלקוחות נכנסו ראשונים.",),
+            }
+            paths = tuple(Path(directory) / name for name in sources)
+            for path in paths:
+                path.write_text("\n".join(sources[path.name]) + "\n", encoding="utf-8")
+            preview = viewer.build_htr_artifact_preview(
+                {"case": ["text_source"], "seed": ["3"]}, corpus_paths=paths,
+            )
+        self.assertEqual({line["text_source"] for line in preview["lines"]}, {"first.txt"})
+        page_lines = preview["transcript"].splitlines()
+        self.assertGreater(len(page_lines), 1)
+        page_text = " ".join(page_lines)
+        self.assertTrue(page_text.startswith(sentences[0]))
+        self.assertIn("לאחר מכן", page_text)
+        self.assertTrue(" ".join(sentences).startswith(page_text))
+        for line in preview["lines"]:
+            self.assertIn(line["text"], page_lines)
+
     def test_compatibility_aliases_and_assets(self):
         self.assertIs(synth, old_synth)
         self.assertIs(viewer, old_viewer)

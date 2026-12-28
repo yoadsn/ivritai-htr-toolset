@@ -8,11 +8,13 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
-from PIL import Image, ImageFont
+from PIL import Image, ImageDraw, ImageFont
 
 from document_synth.crossouts import CROSSOUT_STYLES, _wavy_scribble_path, draw_crossout, plan_crossout
+from document_synth.disfluencies import Correction, _directional_fade, _partial_reink, render_font_correction
 from document_synth.htr_lines import (
     HEBREW_LETTER_SET,
     HebrewTextSampler,
@@ -29,10 +31,78 @@ from document_synth.htr_lines import (
     split_writer_fonts,
 )
 from document_synth.overcrops import DEFAULT_OVERCROP_RATE, measure_overcrop
-from document_synth.synth import SynthConfig, _htr_word_to_visual, _sample_mixed_htr_token, generate_full_page
+from document_synth.synth import (
+    SynthConfig, _apply_pen_physics, _hebrew_font_bytes, _htr_word_to_visual, _load_pil_font,
+    _sample_mixed_htr_token, generate_full_page,
+)
 
 
 class TestHtrLines(unittest.TestCase):
+    def test_partial_reink_samples_a_new_gradient_for_each_letter(self):
+        font = _load_pil_font(
+            _hebrew_font_bytes(eligible_hebrew_fonts()[0]["path"]), 54, layout_engine=ImageFont.Layout.BASIC,
+        )
+        word = "זכות"
+        visual_word = _htr_word_to_visual(word)
+        original = Image.new("L", (256, 128))
+        origin = (24, 24)
+        ImageDraw.Draw(original).text(origin, visual_word, font=font, fill=255)
+        with patch("document_synth.disfluencies._directional_fade", wraps=_directional_fade) as fade:
+            result = render_font_correction(
+                np.random.default_rng(44), Correction("reink_letters", 1, "כו"),
+                visual_word, font, origin, 0, original, 2,
+            )
+        self.assertIsNotNone(result)
+        self.assertEqual(fade.call_count, 2)
+        first, second = (call.args for call in fade.call_args_list)
+        self.assertNotEqual(first[1], second[1])  # anchor
+        self.assertNotEqual(first[2], second[2])  # direction
+        self.assertNotEqual(first[3], second[3])  # fade length
+
+    def test_htr_graphite_softens_blotchiness_without_changing_the_ink_mask(self):
+        ink = np.ones((96, 96), dtype=np.float32)
+        old_mask, old_ink = _apply_pen_physics(np.random.default_rng(44), ink, "graphite", "thick")
+        new_mask, new_ink = _apply_pen_physics(
+            np.random.default_rng(44), ink, "graphite", "thick", preserve_gaps=True,
+        )
+        np.testing.assert_array_equal(old_mask, new_mask)
+        self.assertLess(float(new_ink.std()), 0.42 * float(old_ink.std()))
+
+    def test_retouch_fade_can_start_off_center_and_run_diagonally(self):
+        direction = np.sqrt(0.5)
+        fade = _directional_fade((8, 12), (3, 5), (direction, -direction), 6)
+        self.assertAlmostEqual(float(fade[5, 3]), 0.5)
+        self.assertEqual(float(fade[0, 11]), 0)
+        self.assertEqual(float(fade[7, 0]), 1)
+        self.assertGreater(fade[6, 3], fade[5, 3])
+        self.assertLess(fade[5, 4], fade[5, 3])
+
+    def test_reink_fade_drop_uses_visible_glyph_height_and_can_be_abrupt(self):
+        hard_edge = _directional_fade((1, 5), (2, 0), (1, 0), 0)
+        np.testing.assert_array_equal(hard_edge, [[1, 1, 1, 0, 0]])
+
+        tile = Image.new("L", (30, 120))
+        ImageDraw.Draw(tile).rectangle((8, 40, 21, 59), fill=255)
+        rng = np.random.default_rng(44)
+        with patch("document_synth.disfluencies._directional_fade", wraps=_directional_fade) as fade:
+            for _ in range(500):
+                _partial_reink(rng, tile)
+        widths = np.array([call.args[3] for call in fade.call_args_list])
+        self.assertGreater(np.count_nonzero(widths == 0), 0)
+        self.assertLessEqual(widths.max(), 10)  # Half of the 20 pixels of ink, excluding padding.
+        self.assertAlmostEqual(widths.mean() / 20, 0.20, delta=0.02)
+
+    def test_thick_htr_pen_preserves_narrow_ink_gaps(self):
+        ink = np.zeros((24, 24), dtype=np.float32)
+        ink[3:21, [10, 13]] = 1
+        ordinary, _ = _apply_pen_physics(np.random.default_rng(44), ink, "ballpoint", "thick")
+        htr, _ = _apply_pen_physics(
+            np.random.default_rng(44), ink, "ballpoint", "thick", preserve_gaps=True,
+        )
+        self.assertGreater(float(ordinary[12, 11:13].min()), 0.5)
+        self.assertLess(float(htr[12, 11:13].max()), 0.35)
+        np.testing.assert_array_equal(htr[3:21, [10, 13]], ink[3:21, [10, 13]])
+
     def test_overcrop_defaults_apply_only_to_training(self):
         self.assertEqual(_resolve_overcrop_rate(None, "train"), DEFAULT_OVERCROP_RATE)
         self.assertEqual(_resolve_overcrop_rate(None, "holdout"), 0)
@@ -81,6 +151,7 @@ class TestHtrLines(unittest.TestCase):
         self.assertEqual(_htr_word_to_visual("5מ׳"), "׳מ5")
         self.assertEqual(_htr_word_to_visual("472-א"), "א-472")
         self.assertEqual(_htr_word_to_visual("56ר2"), "2ר56")
+        self.assertEqual(_htr_word_to_visual("4.9"), "4.9")
 
         spans = extract_clean_hebrew_spans("שָׁלוֹם עולם טוב מאוד היום. English 123 כאן נבדוק משפט שני ארוך יותר.")
         self.assertGreaterEqual(len(spans), 2)
@@ -115,6 +186,55 @@ class TestHtrLines(unittest.TestCase):
         for line in mixed_lines:
             self.assertIn(line["mixed_token"]["token"], line["text"].split())
             self.assertIn(line["text"], page["transcript"].splitlines())
+
+    def test_external_corpora_read_forward_without_splicing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = (Path(tmp) / f"{name}.txt" for name in ("first", "second"))
+            first.write_text("שָׁלוֹם\nעולם 472-א.\n\nכאן סוף English מדלגים\n", encoding="utf-8-sig")
+            second.write_text("מחר נצא מבית־הספר\n", encoding="utf-8")
+            sampler = HebrewTextSampler.from_corpus_files((first, second))
+            rng = np.random.default_rng(789)
+            punct = frozenset(".-")
+            digits = frozenset("0123456789")
+            seen = set()
+            for _ in range(80):
+                words, source = sampler.sample_words(rng, 80, punct, digits)
+                seen.add((source, " ".join(words)))
+            self.assertEqual(seen, {
+                ("external_corpus:1", "שלום עולם 472-א."),
+                ("external_corpus:1", "עולם 472-א."),
+                ("external_corpus:1", "כאן סוף"),
+                ("external_corpus:2", "מחר נצא מבית-הספר"),
+            })
+            with self.assertRaisesRegex(ValueError, "missing.txt"):
+                HebrewTextSampler.from_corpus_files((first.with_name("missing.txt"),))
+            first.write_text("English only\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "no usable Hebrew lines"):
+                HebrewTextSampler.from_corpus_files((first,))
+
+    def test_external_corpus_reaches_both_exporters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            source = out / "source.txt"
+            first_line = "אחרי הגשם הילדים מצאו שלולית גדולה ליד הכניסה"
+            second_line = "הם קפצו מעל המים והמשיכו יחד לבית הספר"
+            source.write_text(f"{first_line}\n{second_line}\n", encoding="utf-8")
+            options = dict(
+                target_lines=8, fonts=list(eligible_hebrew_fonts()[:2]), corpus_paths=(source,),
+                base_seed=1205, texture_split="train", img_subdir="images", verbose=False,
+            )
+            local, _ = generate_split(out_dir=out, jsonl_name="local.jsonl", workers=1, **options)
+            sharded, _ = generate_shard_tar(
+                tar_path=out / "shard.tar", jsonl_path=out / "shard.jsonl", file_prefix="sample_",
+                primary_jsonl_in_tar="train.jsonl", workers=2, **options,
+            )
+            self.assertEqual(
+                [(r["text"], r["source"]) for r in local],
+                [(r["text"], r["source"]) for r in sharded],
+            )
+            for row in local:
+                self.assertEqual(row["source"], "external_corpus:1")
+                self.assertIn(f" {row['text']} ", f" {first_line} {second_line} ")
 
     def test_full_page_htr_lines_2d_and_3d(self):
         fonts = eligible_hebrew_fonts()

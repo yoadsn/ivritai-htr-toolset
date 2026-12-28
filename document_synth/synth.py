@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass
 from functools import lru_cache
 import glob
 import io
+from itertools import islice
 import json
 import math
 import os
@@ -795,7 +796,7 @@ def _draw_casia_foreground(
 
 
 _RTL_PAREN_TRANS = str.maketrans("()", ")(")
-_HTR_DIGIT_RUN = re.compile(r"[0-9]+")
+_HTR_DIGIT_RUN = re.compile(r"[0-9]+(?:\.[0-9]+)*")
 
 
 def _htr_word_to_visual(word: str) -> str:
@@ -803,7 +804,7 @@ def _htr_word_to_visual(word: str) -> str:
     visual = word.translate(_RTL_PAREN_TRANS)[::-1]
     # The supported mixed forms use ASCII digit runs surrounded by Hebrew
     # letters or punctuation. The runs move right-to-left but digits within
-    # each run must still be drawn left-to-right.
+    # each run, including decimal numbers, must still be drawn left-to-right.
     return _HTR_DIGIT_RUN.sub(lambda match: match[0][::-1], visual)
 
 
@@ -907,7 +908,8 @@ def _render_htr_lines_onto_canvas(
 ) -> list[dict]:
     """Render exact-GT RTL Hebrew lines right-to-left with zero word clipping and full geometry tracking."""
     safe_x0, safe_x1 = htr_spec["safe_x_bounds"]
-    sample_words_fn = htr_spec["sample_words_fn"]
+    sample_words_fn = htr_spec.get("sample_words_fn")
+    sample_page_words_fn = htr_spec.get("sample_page_words_fn")
     crossout_mode = htr_spec["crossouts"]
     crossout_rng = htr_spec["crossout_rng"]
     dense_ink = htr_spec["crossout_dense_ink"]
@@ -915,9 +917,19 @@ def _render_htr_lines_onto_canvas(
     overcrop_rate = htr_spec.get("overcrop_rate", 0.0)
     mixed_token_rng = htr_spec["mixed_token_rng"]
     mixed_token_rate = htr_spec.get("mixed_token_rate", 0.0)
+    correction_rng = htr_spec.get("disfluency_rng")
+    correction_mode = htr_spec.get("disfluency_mode", "mixed")
+    alternate_font = htr_spec.get("disfluency_font")
+    overwrite_face_rng = htr_spec.get("overwrite_face_rng")
     raw_htr_lines: list[dict] = []
     if safe_x1 - safe_x0 < max(80.0, line_spacing * 2.2):
         return raw_htr_lines
+
+    page_words = None
+    pending_words = []
+    max_line_words = 14
+    if sample_page_words_fn is not None:
+        page_words, text_source = sample_page_words_fn(rng)
 
     # Measure constant non-ascender top for hang_top alignment so tall lameds rise naturally above the line
     ref_top_rel: float | None = None
@@ -942,13 +954,21 @@ def _render_htr_lines_onto_canvas(
         budget_px = max(line_spacing * 2.0, (line_right - safe_x0) * budget_frac)
         line_left_lim = max(safe_x0, line_right - budget_px)
 
-        est_chars = max(12, int(round(budget_px / max(6.0, base_font_px * 0.44))))
-        cand_words, text_source = sample_words_fn(rng, est_chars)
+        if page_words is not None:
+            # Keep a small lookahead for fit and correction planning. Only
+            # advance the stream once the selected words are on the canvas.
+            pending_words.extend(islice(page_words, max_line_words + 2 - len(pending_words)))
+            if not pending_words:
+                break
+            cand_words = pending_words
+        else:
+            est_chars = max(12, int(round(budget_px / max(6.0, base_font_px * 0.44))))
+            cand_words, text_source = sample_words_fn(rng, est_chars)
         if not cand_words:
             continue
 
         mixed_token = None
-        if mixed_token_rng is not None and mixed_token_rng.random() < mixed_token_rate:
+        if page_words is None and mixed_token_rng is not None and mixed_token_rng.random() < mixed_token_rate:
             mixed_token = _sample_mixed_htr_token(mixed_token_rng, htr_spec.get("mixed_token_chars", ""))
             if mixed_token is not None:
                 cue, token, _ = mixed_token
@@ -957,7 +977,7 @@ def _render_htr_lines_onto_canvas(
                 offset = int(mixed_token_rng.integers(0, min(3, len(cand_words))))
                 cand_words = [*cand_words[:offset], cue, token, *cand_words[offset:]]
 
-        space_mult = rng.uniform(0.30, 0.54)
+        space_mult = rng.uniform(0.39, 0.60) if stroke_scale == "thick" else rng.uniform(0.30, 0.54)
         space_px = base_font_px * ss * float(space_mult)
         budget_ss = (line_right - line_left_lim) * ss
 
@@ -973,6 +993,8 @@ def _render_htr_lines_onto_canvas(
             except Exception:
                 bb = None
             if bb is None or bb[2] <= bb[0] or bb[3] <= bb[1]:
+                if page_words is not None:
+                    break
                 continue
             bw = float(bb[2] - bb[0])
             gap_before = space_px * float(rng.uniform(0.76, 1.32)) if fitted else 0.0
@@ -980,13 +1002,13 @@ def _render_htr_lines_onto_canvas(
                 break
             fitted.append((w_log, w_vis, bb, gap_before))
             used_ss += gap_before + bw
-            if len(fitted) >= 14:
+            if len(fitted) >= max_line_words:
                 break
 
         if not fitted:
             continue
         gt_text = " ".join(item[0] for item in fitted)
-        if len(gt_text) < 3:
+        if page_words is None and len(gt_text) < 3:
             continue
         mixed_meta = None
         if mixed_token is not None and mixed_token[1] in gt_text.split():
@@ -1001,6 +1023,19 @@ def _render_htr_lines_onto_canvas(
             if edit is not None:
                 fitted, start, stop, replacement, case = edit
 
+        correction = None
+        correction_index = None
+        correction_meta = None
+        if (correction_rng is not None and edit is None and mixed_meta is None
+                and correction_rng.random() < htr_spec["disfluency_rate"]):
+            from document_synth.disfluencies import plan_correction
+
+            for i in correction_rng.permutation(len(fitted)):
+                correction = plan_correction(correction_rng, correction_mode, fitted[i][0])
+                if correction is not None:
+                    correction_index = int(i)
+                    break
+
         line_drift = 0.0 if keep_crisp else float(rng.uniform(-1.8, 1.8)) * ss
         if hang_mode:
             y_anchor = base_y * ss + (0.0 if hang_top else -base_font_px * ss * 0.78)
@@ -1009,11 +1044,11 @@ def _render_htr_lines_onto_canvas(
 
         # Render all words of this line into temporary buffers FIRST so any failure leaves zero orphan ink
         staged: list[tuple[Image.Image, int, int, float, float, float, float, float]] = []
-        track_glyphs = mixed_meta is None and edit is None and overcrop_rng is not None
+        track_glyphs = mixed_meta is None and edit is None and correction is None and overcrop_rng is not None
         glyph_points = [] if track_glyphs and overcrop_rng.random() < overcrop_rate else None
         cursor_r = line_right * ss
         ok_line = True
-        for w_log, w_vis, bbox, gap_before in fitted:
+        for word_index, (w_log, w_vis, bbox, gap_before) in enumerate(fitted):
             cursor_r -= gap_before
             bw = bbox[2] - bbox[0]
             bh = bbox[3] - bbox[1]
@@ -1038,6 +1073,31 @@ def _render_htr_lines_onto_canvas(
             except OSError:
                 ok_line = False
                 break
+
+            if word_index == correction_index:
+                from document_synth.disfluencies import OVERWRITE_MODES, render_font_correction
+
+                alternate_letters = []
+                if alternate_font is not None and correction.mode in OVERWRITE_MODES:
+                    rate = htr_spec["overwrite_face_rate"]
+                    alternate_letters = [
+                        i for i in range(correction.start, correction.start + len(correction.intended))
+                        if overwrite_face_rng.random() < rate
+                    ]
+                corrected = render_font_correction(
+                    correction_rng, correction, w_vis, font, (w_pad - bbox[0], w_pad - bbox[1]),
+                    sw_font, w_img, ss, alternate_font, alternate_letters,
+                )
+                if corrected is not None:
+                    w_img = corrected
+                    correction_meta = {
+                        "mode": correction.mode, "word_index": word_index, "word": w_log,
+                        "letter_index": correction.start, "intended": correction.intended,
+                        "abandoned": correction.abandoned,
+                        "overwrite_font": alternate_font.getname()[0] if alternate_letters else None,
+                        "alternate_letter_indices": alternate_letters,
+                        "backend": "font_masks",
+                    }
 
             ang = 0.0 if keep_crisp else float(rng.uniform(-3.0, 3.0))
             px0 = int(round(wx_left_ss - w_pad))
@@ -1154,6 +1214,12 @@ def _render_htr_lines_onto_canvas(
             line_word_anchors.append((wx0_1x, wy_base))
             line_word_anchors.append((wx1_1x, wy_base))
 
+        if page_words is not None:
+            # A false start adds one ink unit that is not a source word. It
+            # can also push some fitted words onto the following row.
+            consumed = len(fitted) - int(edit is not None and case == "false_start")
+            del pending_words[:consumed]
+
         w_cx = np.array([0.5 * (s[3] + s[5]) for s in words_lr], dtype=np.float32)
         w_yb = np.array([s[7] for s in words_lr], dtype=np.float32)
         xs = np.linspace(
@@ -1201,6 +1267,7 @@ def _render_htr_lines_onto_canvas(
                 **({"mixed_token": mixed_meta} if mixed_meta else {}),
                 **({"glyph_points": np.concatenate(glyph_points)} if glyph_points else {}),
                 **({"artifact": artifact} if artifact is not None else {}),
+                **({"disfluency": correction_meta} if correction_meta is not None else {}),
             }
         )
         if baselines_out is not None and len(line_word_anchors) >= 2:
@@ -1343,6 +1410,16 @@ def _draw_font_foreground(
                 scale_fix = float(np.clip(target_h / max(actual_h, 2.0), 0.55, 2.6))
                 base_font_px = max(min_px, int(round(base_font_px * scale_fix)))
                 font = _load_pil_font(font_source, base_font_px * ss, layout_engine=layout_engine)
+        if htr_spec is not None:
+            # A reference word containing a lamed can look large enough even
+            # when the bodies of its ordinary letters are tiny.
+            body_boxes = [font.getbbox(char) for char in "בדהכמסר"]
+            body_heights = [bottom - top for _, top, _, bottom in body_boxes]
+            body_height = float(np.median(body_heights)) / ss
+            min_body_height = max(19.0 if stroke_scale == "thick" else 16.0, 0.36 * line_spacing)
+            if 0 < body_height < min_body_height:
+                base_font_px = math.ceil(base_font_px * min(1.65, min_body_height / body_height))
+                font = _load_pil_font(font_source, base_font_px * ss, layout_engine=layout_engine)
     except Exception:
         return _draw_asemic_foreground(rng, H, W, line_ys, line_spacing, 2.0), "asemic-fallback", []
 
@@ -1470,6 +1547,30 @@ def _draw_font_foreground(
     raw_htr_lines: list[dict] = []
 
     if htr_spec is not None:
+        if htr_spec.get("disfluency_rate"):
+            from document_synth.disfluencies import DEFAULT_OVERWRITE_FACE_RATE, OVERWRITE_MODES
+
+            alternate_path = htr_spec.get("disfluency_font_path")
+            rate = float(htr_spec.get("overwrite_face_rate", DEFAULT_OVERWRITE_FACE_RATE))
+            if not 0.0 <= rate <= 1.0:
+                raise ValueError("overwrite_face_rate must be between 0 and 1")
+            if rate and htr_spec.get("disfluency_mode", "mixed") in ("mixed", *OVERWRITE_MODES):
+                if not alternate_path:
+                    from document_synth.htr_lines import eligible_hebrew_fonts
+
+                    writer = Path(htr_spec["font_archive_path"]).parent
+                    alternatives = [f["path"] for f in eligible_hebrew_fonts() if Path(f["path"]).parent != writer]
+                    if alternatives:
+                        face_rng = np.random.default_rng([htr_spec["disfluency_seed"], 0xFACE])
+                        alternate_path = str(face_rng.choice(alternatives))
+                if alternate_path:
+                    htr_spec = {
+                        **htr_spec, "overwrite_face_rate": rate,
+                        "overwrite_face_rng": np.random.default_rng([htr_spec["disfluency_seed"], 0xFACE02]),
+                        "disfluency_font": _load_pil_font(
+                            _hebrew_font_bytes(alternate_path), font.size, layout_engine=layout_engine,
+                        ),
+                    }
         raw_htr_lines = _render_htr_lines_onto_canvas(
             rng=rng,
             canvas=canvas,
@@ -2592,6 +2693,7 @@ def _apply_pen_physics(
     pen: str,
     stroke_scale: str,
     allow_dilate: bool = True,
+    preserve_gaps: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return (alpha_gt, ink_vis): continuous clean GT mask + textured visual ink absorption.
 
@@ -2613,7 +2715,13 @@ def _apply_pen_physics(
         alpha = np.minimum(alpha, gaussian_filter(binary_erosion(alpha > 0.35, iterations=1).astype(np.float32), sigma=0.65) * 1.15)
     elif allow_dilate and stroke_scale == "thick" and r_med < target_r * 0.85:
         n_dil = int(rng.choice([1, 1, 2])) if r_med < 1.8 else 1
-        alpha = np.maximum(alpha, gaussian_filter(binary_dilation(alpha > 0.35, iterations=n_dil).astype(np.float32), sigma=0.65))
+        if preserve_gaps:
+            # Hard dilation can seal counters in small Hebrew handwriting.
+            # Keep the original stroke core and allow only a soft ink fringe.
+            fringe = gaussian_filter(mask.astype(np.float32), sigma=0.85) * 0.52
+            alpha = np.maximum(alpha, fringe)
+        else:
+            alpha = np.maximum(alpha, gaussian_filter(binary_dilation(mask, iterations=n_dil).astype(np.float32), sigma=0.65))
 
     alpha_gt = np.clip(alpha, 0.0, 1.0).astype(np.float32)
     ink_vis = alpha_gt.copy()
@@ -2636,8 +2744,15 @@ def _apply_pen_physics(
         alpha_gt = np.clip(alpha_gt * nib_mod, 0.0, 1.0)
         ink_vis = alpha_gt.copy()
     elif pen == "graphite":
-        tooth = 0.80 + 0.18 * _smooth_noise(rng, H, W, scale=2.2) + 0.08 * _smooth_noise(rng, H, W, scale=18.0)
-        ink_vis = alpha_gt * np.clip(tooth, 0.56, 1.02)
+        grain = _smooth_noise(rng, H, W, scale=2.2)
+        pressure = _smooth_noise(rng, H, W, scale=18.0)
+        if preserve_gaps:
+            # On line crops, strong short-scale tooth mottles every stroke
+            # and can drown out differences from an actual second pen pass.
+            tooth = np.clip(0.80 + 0.049 * grain + 0.035 * pressure, 0.68, 0.94)
+        else:
+            tooth = np.clip(0.80 + 0.18 * grain + 0.08 * pressure, 0.56, 1.02)
+        ink_vis = alpha_gt * tooth
     elif pen == "faint_pencil":
         # Keep alpha_gt crisp & continuous; visual tooth + calibrated ink_density create realistic faint graphite
         tooth = 0.82 + 0.16 * _smooth_noise(rng, H, W, scale=2.2) + 0.07 * _smooth_noise(rng, H, W, scale=16.0)
@@ -5253,6 +5368,7 @@ def _finalize_htr_lines(
                 "font_px": int(item.get("font_px", 0)),
                 "line_spacing_px": round(float(item.get("line_spacing_px", 0.0)), 1),
                 **({"mixed_token": item["mixed_token"]} if "mixed_token" in item else {}),
+                **({"disfluency": item["disfluency"]} if "disfluency" in item else {}),
                 **({"glyph_points": item["glyph_points"]} if "glyph_points" in item else {}),
                 **({"artifact": item["artifact"]} if "artifact" in item else {}),
                 "_sort_y": float(np.median(base_pts[:, 1])),
@@ -5627,6 +5743,8 @@ def _render_scene(
             "crossout_dense_ink": scale_resolved == "thick" or degrade_resolved == "heavy",
             "overcrop_rng": np.random.default_rng([cfg.seed, 0xC20F]) if htr_spec.get("overcrop_rate") else None,
             "mixed_token_rng": np.random.default_rng([cfg.seed, 0xB1D1]) if htr_spec.get("mixed_token_rate") else None,
+            "disfluency_rng": np.random.default_rng([cfg.seed, 0xD15F]) if htr_spec.get("disfluency_rate") else None,
+            "disfluency_seed": cfg.seed,
             "stroke_px": stroke_px,
         }
     source_desc = domain_resolved
@@ -5786,7 +5904,9 @@ def _render_scene(
     ink_vis2 = alpha_ink2
     if domain_resolved != "pure_negative":
         allow_dil = domain_resolved != "casia_online"
-        alpha_ink, ink_vis = _apply_pen_physics(rng, alpha_ink, pen_resolved, scale_resolved, allow_dilate=allow_dil)
+        alpha_ink, ink_vis = _apply_pen_physics(
+            rng, alpha_ink, pen_resolved, scale_resolved, allow_dilate=allow_dil, preserve_gaps=htr_spec is not None,
+        )
         if np.any(alpha_ink2 > 0.05):
             alpha_ink2, ink_vis2 = _apply_pen_physics(rng, alpha_ink2, pen_resolved, scale_resolved, allow_dilate=allow_dil)
 
@@ -5837,6 +5957,10 @@ def _render_scene(
         else:
             ink_density = float(rng.uniform(1.25, 2.85) if pen_resolved != "ballpoint" else rng.uniform(1.05, 2.35))
     ink_k = ink_palettes[ink_name]
+    if htr_spec is not None and use_page_3d and pen_resolved not in ("graphite", "faint_pencil"):
+        # Oblique lighting and the camera pass can wash out small, colored
+        # handwriting. Keep the color, but give the foreground enough contrast.
+        ink_density = max(ink_density, 2.15)
 
     sec_name = str(rng.choice(["bright_red", "pastel_purple", "orange_brown", "royal_blue", "pink_magenta"]))
     ink_k2 = ink_palettes[sec_name]
@@ -6106,6 +6230,7 @@ def _render_scene(
             framing=framing,
             polylines_px=p3d_polys,
             char_pts_px=p3d_pts_combined,
+            preserve_text_detail=htr_spec is not None,
         )
         R_crop = p3d["R_lin"]
         alpha_gt = p3d["alpha_gt"]
@@ -6386,7 +6511,9 @@ def _render_scene(
         )
         result["htr_lines"] = htr_final
         result["resolved"]["num_htr_lines"] = len(htr_final)
-        if cfg.crossouts != "off" or htr_spec.get("overcrop_rate") or htr_spec.get("mixed_token_rate"):
+        if (htr_spec.get("include_transcript") or cfg.crossouts != "off"
+                or htr_spec.get("overcrop_rate") or htr_spec.get("mixed_token_rate")
+                or htr_spec.get("disfluency_rate")):
             # An incomplete set of verified rows isn't suitable as a whole-page label.
             result["transcript"] = (
                 "\n".join(line["text"] for line in htr_final if line["text"])

@@ -30,6 +30,40 @@ binary sample data, not code, even though the five selected files are small.
 The generator never imports InkSep or ORLI. Its public contract is tested by
 `ink_sep.test_synth` and the ORLI training tests.
 
+## Generate Hebrew HTR lines from real text
+
+Pass one or more local UTF-8 text files. Each file is a source; its lines can
+have different lengths.
+
+```bash
+python -m document_synth.htr_lines --out-dir ./htr-output \
+  --corpus-file /path/to/news.txt --corpus-file /path/to/letters.txt
+```
+
+For each page, the sampler picks a file uniformly, then picks a usable starting
+line uniformly within it. The page reads forward in the same file. The renderer
+wraps the passage to the handwriting width, carrying words that don't fit onto
+the next rendered line. Long sentences can span several rendered lines.
+Blank lines, unsupported tokens, and end of file end the excerpt. The renderer
+keeps whole words, strips niqqud, and uses punctuation and ASCII digits supported
+by the selected font. The transcript records what was rendered. This mode
+replaces the default training text mix and does not insert synthetic IDs.
+
+The manifest's `source` field uses `external_corpus:1`, `external_corpus:2`,
+and so on, in argument order. Held-out validation keeps its existing text
+configuration. Use `--wiki-articles 0` if you want to skip the Wikipedia fetch
+for validation too.
+
+The Python `generate_split` and `generate_shard_tar` APIs accept `corpus_paths`
+for the split being generated. The Cloud Run job also accepts repeated
+`--corpus-file` arguments for files available inside the container. Use a fresh
+GCS output prefix when changing its input files.
+
+To preview local sources, open **Synth Lab → Hebrew HTR → Text source** and
+enter one path per line. The workbench prefills the local sentence file at
+`data/heb-text-sources/2073683.sentences.txt` and shows which file supplied
+each crop.
+
 ## Review Hebrew HTR artifacts
 
 Open **Synth Lab → Hebrew HTR · Artifacts** in `python -m workbench.viewer`.
@@ -49,6 +83,41 @@ For line datasets, opt in with `python -m document_synth.htr_lines
 --crossouts mixed ...` (or `CROSSOUTS=mixed` for the sharded GCP job). Review
 the visual mix before deciding how frequently it should appear in training.
 Use a fresh output prefix for a sharded run with different crossout settings.
+
+Choose **Handwriting disfluencies** to preview ink added directly where the
+writer corrected a word. **Skipped letter** crowds the neighboring letters
+around a narrow or nearly full-size insertion, sometimes overlapping it.
+**Overwrite** puts one or several corrected
+letters over an earlier letter or a short abandoned stroke. **Retouch**
+overlays the same glyph in a heavier stroke with a tiny stretch, rotation,
+and offset. A directional opacity gradient fades the second pass over part
+of the glyph. **Retrace / re-ink** revisits a single
+letter, a run of letters, or a whole faint word, with small changes in width, height and
+position. In multi-letter re-inking, every letter gets its own opacity
+gradient and tiny changes in alignment, approximating lifting and
+reapplying the pen. The opacity drop ranges from abrupt to half the visible
+letter height and averages one fifth of that height. For overwrites, each
+replacement letter independently has a 50% chance of using an alternate
+handwriting font. The Lab can also force either font for comparison and
+shows which letters used the alternate form. The transcript always keeps
+the intended word once.
+Feedback saves the exact crop and page together with the correction metadata.
+
+These variants are opt-in through the shared page renderer's `htr_spec`
+(`disfluency_mode`, `disfluency_rate`, and optionally `overwrite_face_rate`
+or `disfluency_font_path`);
+they aren't part of the training or validation export defaults. In
+`document_synth/disfluencies.py`, `Correction` records intent in logical
+reading order, separate from the font-mask rendering. The masks and short
+abandoned mark approximate the appearance of corrections; they don't
+reconstruct pen order. An online/stroke-based backend can reuse the edit
+plan and transcript semantics and replace the mask rendering with
+editing and replaying a pen trajectory.
+
+Across Hebrew HTR modes, the renderer checks the height of ordinary letter
+bodies, gives thick ink more room between words, and uses a soft ink fringe
+to keep narrow gaps from filling in. The 3D view limits tilt and defocus
+so small strokes survive the camera pass.
 
 Choose **Line overcrop** in the same Lab to inspect clipped line images with
 their complete Hebrew transcript. The training exporters select approximately

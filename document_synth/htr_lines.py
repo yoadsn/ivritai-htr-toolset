@@ -15,9 +15,10 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import Counter
+from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
-from dataclasses import replace
-from functools import lru_cache
+from dataclasses import dataclass, replace
+from functools import lru_cache, partial
 import hashlib
 import html
 import io
@@ -55,6 +56,10 @@ FINAL_AND_RARE_LETTERS: frozenset[str] = frozenset("ךםןףץטזצגסעפכ")
 SAFE_PUNCT: str = ".,?!:-\"'()"
 SAFE_PUNCT_SET: frozenset[str] = frozenset(SAFE_PUNCT)
 MIXED_TOKEN_RATE = 0.003
+ASCII_DIGITS = frozenset("0123456789")
+CORPUS_TEXT_CHARS = HEBREW_LETTER_SET | ASCII_DIGITS
+CORPUS_TOKEN_CHARS = CORPUS_TEXT_CHARS | SAFE_PUNCT_SET
+_DECIMAL_POINT_RE = re.compile(r"(?<=[0-9])\.(?=[0-9])")
 
 _NIQQUD_RE = re.compile(r"[\u0591-\u05c7\u200b-\u200f\u202a-\u202e\ufeff]")
 _NORM_TRANS = str.maketrans(
@@ -249,10 +254,52 @@ def fetch_hewiki_corpus(
     return cache_path
 
 
+def _is_corpus_word(word: str) -> bool:
+    chars = set(word)
+    return chars <= CORPUS_TOKEN_CHARS and bool(chars & CORPUS_TEXT_CHARS)
+
+
+@dataclass(frozen=True)
+class ExternalCorpus:
+    lines: tuple[str, ...]
+    starts: tuple[int, ...]
+
+    @classmethod
+    def load(cls, path: Path) -> "ExternalCorpus":
+        try:
+            with Path(path).expanduser().open(encoding="utf-8-sig") as f:
+                lines = tuple(_NIQQUD_RE.sub("", line.translate(_NORM_TRANS)).strip() for line in f)
+        except (OSError, UnicodeError) as exc:
+            raise ValueError(f"Cannot read Hebrew corpus {path}: {exc}") from exc
+        starts = tuple(
+            i for i, line in enumerate(lines)
+            if line and _is_corpus_word(line.split(maxsplit=1)[0])
+        )
+        if not starts or not any(HEBREW_LETTER_SET.intersection(lines[i]) for i in starts):
+            raise ValueError(f"Hebrew corpus {path} has no usable Hebrew lines")
+        return cls(lines, starts)
+
+    def iter_words(self, rng: np.random.Generator, font_chars: frozenset[str]) -> Iterator[str]:
+        start = self.starts[int(rng.integers(len(self.starts)))]
+        for i in range(start, len(self.lines)):
+            line = self.lines[i]
+            if not line:
+                break
+            for word in line.split():
+                if not _is_corpus_word(word) or (ASCII_DIGITS.intersection(word) - font_chars):
+                    return
+                if "." not in font_chars and _DECIMAL_POINT_RE.search(word):
+                    return
+                yield "".join(c for c in word if c in font_chars)
+
+
 class HebrewTextSampler:
     """Multi-source pure-RTL Hebrew line text sampler with per-font punctuation hygiene."""
 
-    def __init__(self, prose_lines: list[str] | None = None) -> None:
+    def __init__(
+        self, prose_lines: list[str] | None = None, *, external_corpora: tuple[ExternalCorpus, ...] = (),
+    ) -> None:
+        self.external_corpora = external_corpora
         self.base_words: tuple[str, ...] = tuple(
             w for w in HEBREW_WORDS if len(w) >= 2 and set(w) <= HEBREW_LETTER_SET
         )
@@ -284,6 +331,10 @@ class HebrewTextSampler:
         }
 
     @classmethod
+    def from_corpus_files(cls, corpus_paths: tuple[Path, ...]) -> "HebrewTextSampler":
+        return cls(external_corpora=tuple(ExternalCorpus.load(path) for path in corpus_paths))
+
+    @classmethod
     def from_corpus_file(cls, corpus_path: Path | None) -> "HebrewTextSampler":
         if corpus_path is not None and corpus_path.is_file():
             lines = [ln.strip() for ln in corpus_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -304,13 +355,42 @@ class HebrewTextSampler:
             return None
         return clean_hebrew_token(cleaned)
 
+    def sample_page_words(
+        self, rng: np.random.Generator, *, font_chars: frozenset[str],
+    ) -> tuple[Iterator[str], str]:
+        """Choose one source and starting row, then stream its words in order."""
+        source = int(rng.integers(len(self.external_corpora)))
+        return self.external_corpora[source].iter_words(rng, font_chars), f"external_corpus:{source + 1}"
+
+    def render_text_spec(self, font_entry: dict) -> dict:
+        punct = frozenset(font_entry["supported_punct"])
+        if self.external_corpora:
+            digits = ASCII_DIGITS.intersection(font_entry.get("mixed_token_chars", ""))
+            return {"sample_page_words_fn": partial(
+                self.sample_page_words, font_chars=HEBREW_LETTER_SET | punct | digits,
+            )}
+        return {"sample_words_fn": partial(self.sample_words, supported_punct=punct)}
+
     def sample_words(
         self,
         rng: np.random.Generator,
         target_chars: int,
         supported_punct: frozenset[str],
+        supported_digits: frozenset[str] = frozenset(),
     ) -> tuple[list[str], str]:
-        """Sample a list of pure-RTL logical Hebrew words + source tag."""
+        """Sample logical Hebrew words and their source tag."""
+        if self.external_corpora:
+            chars = HEBREW_LETTER_SET | supported_punct | supported_digits
+            stream, source = self.sample_page_words(rng, font_chars=chars)
+            words: list[str] = []
+            n_chars = 0
+            for word in stream:
+                words.append(word)
+                n_chars += len(word) + 1
+                if n_chars >= target_chars + 18:
+                    break
+            return words, source
+
         u = float(rng.random())
         use_prose = bool(self.prose_lines) and u < 0.65
         use_rare = (not use_prose) and (u >= 0.85 if self.prose_lines else u >= 0.65)
@@ -646,10 +726,11 @@ def _init_worker(
     out_img_dir_str: str,
     rel_img_prefix: str,
     jpeg_quality: int,
+    sampler: HebrewTextSampler | None = None,
 ) -> None:
     global _WORKER_SAMPLER, _WORKER_FONTS, _WORKER_TEXTURE_SPLIT
     global _WORKER_OUT_IMG_DIR, _WORKER_REL_IMG_PREFIX, _WORKER_JPEG_QUALITY
-    _WORKER_SAMPLER = HebrewTextSampler.from_corpus_file(Path(corpus_path_str) if corpus_path_str else None)
+    _WORKER_SAMPLER = sampler or HebrewTextSampler.from_corpus_file(Path(corpus_path_str) if corpus_path_str else None)
     _WORKER_FONTS = fonts
     _WORKER_TEXTURE_SPLIT = texture_split
     _WORKER_OUT_IMG_DIR = Path(out_img_dir_str)
@@ -676,6 +757,11 @@ def mixed_token_spec(font_entry: dict, rate: float) -> dict:
     return {"mixed_token_chars": chars, "mixed_token_rate": rate if any(c in chars for c in "123456789") else 0.0}
 
 
+def _check_corpus_progress(corpus_paths: tuple[Path, ...], empty_pages: int) -> None:
+    if corpus_paths and empty_pages >= 32:
+        raise ValueError("External Hebrew corpora produced no usable line crops in 32 or more consecutive pages")
+
+
 def _render_page_task(
     task: tuple[int, int, int], crossouts: str = "off", overcrop_rate: float = 0.0,
 ) -> list[dict[str, Any]]:
@@ -686,7 +772,6 @@ def _render_page_task(
     rng = np.random.default_rng(page_seed)
     # Balanced round-robin writer coverage across pages so every writer is uniformly represented
     font_entry = _WORKER_FONTS[page_idx % len(_WORKER_FONTS)]
-    supported_punct = frozenset(font_entry["supported_punct"])
 
     cfg, page_w, page_h, line_spacing_range = sample_htr_page_config(
         rng,
@@ -695,16 +780,15 @@ def _render_page_task(
     )
     cfg = replace(cfg, crossouts=crossouts)
 
-    def _sample_words(line_rng: np.random.Generator, target_chars: int) -> tuple[list[str], str]:
-        return _WORKER_SAMPLER.sample_words(line_rng, target_chars, supported_punct)
-
     htr_spec = {
         "font_archive_path": font_entry["path"],
-        "sample_words_fn": _sample_words,
+        **_WORKER_SAMPLER.render_text_spec(font_entry),
         "line_spacing_range": line_spacing_range,
         "skip_skeleton": True,
         "overcrop_rate": _overcrop_candidate_rate(overcrop_rate),
-        **mixed_token_spec(font_entry, MIXED_TOKEN_RATE if _WORKER_TEXTURE_SPLIT == "train" else 0.0),
+        **mixed_token_spec(
+            font_entry, MIXED_TOKEN_RATE if _WORKER_TEXTURE_SPLIT == "train" and not _WORKER_SAMPLER.external_corpora else 0.0,
+        ),
     }
     page = generate_full_page(cfg, page_w=page_w, page_h=page_h, htr_spec=htr_spec)
     htr_lines = page.get("htr_lines") or []
@@ -767,7 +851,8 @@ def generate_split(
     img_subdir: str,
     target_lines: int,
     fonts: list[dict[str, Any]],
-    corpus_path: Path | None,
+    corpus_path: Path | None = None,
+    corpus_paths: tuple[Path, ...] = (),
     base_seed: int,
     texture_split: str,
     workers: int = 8,
@@ -779,6 +864,7 @@ def generate_split(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Generate ``target_lines`` exact-GT single-line cutouts into ``out_dir`` with multiprocessing."""
     overcrop_rate = _resolve_overcrop_rate(overcrop_rate, texture_split)
+    sampler = HebrewTextSampler.from_corpus_files(corpus_paths) if corpus_paths else None
     out_dir.mkdir(parents=True, exist_ok=True)
     img_dir = out_dir / img_subdir
     img_dir.mkdir(parents=True, exist_ok=True)
@@ -788,21 +874,24 @@ def generate_split(
     page_counter = 0
     pages_rendered = 0
     batch_pages = max(workers * 4, 16)
+    empty_pages = 0
 
     corpus_str = str(corpus_path) if corpus_path is not None else None
     if workers <= 1:
-        _init_worker(corpus_str, fonts, texture_split, str(img_dir), img_subdir, jpeg_quality)
+        _init_worker(corpus_str, fonts, texture_split, str(img_dir), img_subdir, jpeg_quality, sampler)
         while len(all_records) < target_lines:
             pseed = base_seed + page_counter * 10007
             recs = _render_page_task((page_counter, pseed, max_lines_per_page), crossouts, overcrop_rate)
             page_counter += 1
             pages_rendered += 1
             all_records.extend(recs)
+            empty_pages = 0 if recs else empty_pages + 1
+            _check_corpus_progress(corpus_paths, empty_pages)
     else:
         with ProcessPoolExecutor(
             max_workers=workers,
             initializer=_init_worker,
-            initargs=(corpus_str, fonts, texture_split, str(img_dir), img_subdir, jpeg_quality),
+            initargs=(corpus_str, fonts, texture_split, str(img_dir), img_subdir, jpeg_quality, sampler),
         ) as ex:
             while len(all_records) < target_lines:
                 remaining = target_lines - len(all_records)
@@ -813,11 +902,14 @@ def generate_split(
                     for k in range(n_submit)
                 ]
                 page_counter += n_submit
+                before = len(all_records)
                 futs = [ex.submit(_render_page_task, t, crossouts, overcrop_rate) for t in tasks]
                 for fut in as_completed(futs):
                     recs = fut.result()
                     pages_rendered += 1
                     all_records.extend(recs)
+                empty_pages = 0 if len(all_records) > before else empty_pages + n_submit
+                _check_corpus_progress(corpus_paths, empty_pages)
                 if verbose:
                     dt = time.perf_counter() - t0
                     rate = len(all_records) / max(dt, 1e-6)
@@ -865,10 +957,11 @@ def _init_bytes_worker(
     fonts: list[dict[str, Any]],
     texture_split: str,
     jpeg_quality: int,
+    sampler: HebrewTextSampler | None = None,
 ) -> None:
     """Initialize a worker that returns encoded JPEG bytes in memory (zero /tmp file churn)."""
     global _WORKER_SAMPLER, _WORKER_FONTS, _WORKER_TEXTURE_SPLIT, _WORKER_JPEG_QUALITY
-    _WORKER_SAMPLER = HebrewTextSampler.from_corpus_file(Path(corpus_path_str) if corpus_path_str else None)
+    _WORKER_SAMPLER = sampler or HebrewTextSampler.from_corpus_file(Path(corpus_path_str) if corpus_path_str else None)
     _WORKER_FONTS = fonts
     _WORKER_TEXTURE_SPLIT = texture_split
     _WORKER_JPEG_QUALITY = int(jpeg_quality)
@@ -883,7 +976,6 @@ def _render_page_bytes_task(
 
     rng = np.random.default_rng(page_seed)
     font_entry = _WORKER_FONTS[(page_idx + writer_offset) % len(_WORKER_FONTS)]
-    supported_punct = frozenset(font_entry["supported_punct"])
 
     cfg, page_w, page_h, line_spacing_range = sample_htr_page_config(
         rng,
@@ -892,16 +984,15 @@ def _render_page_bytes_task(
     )
     cfg = replace(cfg, crossouts=crossouts)
 
-    def _sample_words(line_rng: np.random.Generator, target_chars: int) -> tuple[list[str], str]:
-        return _WORKER_SAMPLER.sample_words(line_rng, target_chars, supported_punct)
-
     htr_spec = {
         "font_archive_path": font_entry["path"],
-        "sample_words_fn": _sample_words,
+        **_WORKER_SAMPLER.render_text_spec(font_entry),
         "line_spacing_range": line_spacing_range,
         "skip_skeleton": True,
         "overcrop_rate": _overcrop_candidate_rate(overcrop_rate),
-        **mixed_token_spec(font_entry, MIXED_TOKEN_RATE if _WORKER_TEXTURE_SPLIT == "train" else 0.0),
+        **mixed_token_spec(
+            font_entry, MIXED_TOKEN_RATE if _WORKER_TEXTURE_SPLIT == "train" and not _WORKER_SAMPLER.external_corpora else 0.0,
+        ),
     }
     page = generate_full_page(cfg, page_w=page_w, page_h=page_h, htr_spec=htr_spec)
     htr_lines = page.get("htr_lines") or []
@@ -963,7 +1054,8 @@ def generate_shard_tar(
     alias_jsonls_in_tar: tuple[str, ...] = (),
     target_lines: int,
     fonts: list[dict[str, Any]],
-    corpus_path: Path | None,
+    corpus_path: Path | None = None,
+    corpus_paths: tuple[Path, ...] = (),
     base_seed: int,
     texture_split: str,
     writer_offset: int = 0,
@@ -980,8 +1072,10 @@ def generate_shard_tar(
 
     Workers return encoded JPEG bytes directly to the parent process, which streams each
     cutout straight into ``tar_path`` (zero loose image files on tmpfs).
+    A caller-supplied executor must already be initialized with the requested corpus.
     """
     overcrop_rate = _resolve_overcrop_rate(overcrop_rate, texture_split)
+    sampler = HebrewTextSampler.from_corpus_files(corpus_paths) if corpus_paths and executor is None else None
     tar_path.parent.mkdir(parents=True, exist_ok=True)
     jsonl_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1000,11 +1094,11 @@ def generate_shard_tar(
         ex = ProcessPoolExecutor(
             max_workers=workers,
             initializer=_init_bytes_worker,
-            initargs=(corpus_str, fonts, texture_split, jpeg_quality),
+            initargs=(corpus_str, fonts, texture_split, jpeg_quality, sampler),
         )
         own_executor = True
     elif ex is None:
-        _init_bytes_worker(str(corpus_path) if corpus_path else None, fonts, texture_split, jpeg_quality)
+        _init_bytes_worker(str(corpus_path) if corpus_path else None, fonts, texture_split, jpeg_quality, sampler)
 
     try:
         with tarfile.open(tar_tmp, mode="w") as tf:
@@ -1028,7 +1122,10 @@ def generate_shard_tar(
                     tf.addfile(ti, io.BytesIO(jpg_bytes))
                     final_records.append(row)
 
+            empty_pages = 0
             while seq_idx < target_lines:
+                before = seq_idx
+                first_page = page_counter
                 if ex is None:
                     pseed = base_seed + page_counter * 10007
                     batch_items = _render_page_bytes_task(
@@ -1060,6 +1157,8 @@ def generate_shard_tar(
                             f"({pages_rendered} pages, {rate:.1f} lines/s, {dt:.1f}s)",
                             flush=True,
                         )
+                empty_pages = 0 if seq_idx > before else empty_pages + page_counter - first_page
+                _check_corpus_progress(corpus_paths, empty_pages)
 
             jsonl_bytes = ("\n".join(json.dumps(r, ensure_ascii=False) for r in final_records) + "\n").encode("utf-8")
             for name_in_tar in (primary_jsonl_in_tar, *alias_jsonls_in_tar):
@@ -1420,6 +1519,8 @@ def main() -> None:
     p.add_argument("--heldout-writers", type=int, default=20, help="Number of held-out writers for validation")
     p.add_argument("--wiki-articles", type=int, default=2500, help="Hebrew Wikipedia articles to fetch for prose corpus (0 to skip)")
     p.add_argument("--corpus-cache", type=Path, default=None, help="Path to cached cleaned Hebrew prose lines file")
+    p.add_argument("--corpus-file", type=Path, action="append", default=[],
+                   help="Use a local UTF-8 Hebrew text source for training (repeat for multiple sources)")
     p.add_argument("--qa-samples", type=int, default=20, help="Number of samples in qa_sheet.png")
     p.add_argument("--jpeg-quality", type=int, default=93, help="JPEG quality for saved line cutouts")
     p.add_argument("--crossouts", choices=CROSSOUT_MODES, default="off",
@@ -1440,7 +1541,7 @@ def main() -> None:
     print(f"[Fonts] {len(train_fonts)} train writers | {len(val_fonts)} held-out val writers (seed={args.writer_split_seed})", flush=True)
 
     corpus_path: Path | None = None
-    if args.wiki_articles > 0:
+    if args.wiki_articles > 0 and (not args.corpus_file or args.val_lines > 0):
         cache_p = args.corpus_cache or (out_dir / "_corpus_cache" / f"hewiki_{args.wiki_articles}.txt")
         try:
             corpus_path = fetch_hewiki_corpus(cache_p, num_articles=args.wiki_articles)
@@ -1460,6 +1561,7 @@ def main() -> None:
             target_lines=args.train_lines,
             fonts=train_fonts,
             corpus_path=corpus_path,
+            corpus_paths=tuple(args.corpus_file),
             base_seed=args.seed,
             texture_split="train",
             workers=args.workers,
@@ -1502,6 +1604,7 @@ def main() -> None:
         "overcrop_rate": args.overcrop_rate,
         "total_elapsed_sec": total_sec,
         "corpus_cache": str(corpus_path) if corpus_path else None,
+        "train_corpus_files": [str(path) for path in args.corpus_file],
         "train": train_stats,
         "val_heldout_writers": val_stats,
     }

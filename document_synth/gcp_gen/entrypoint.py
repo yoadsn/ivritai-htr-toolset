@@ -28,6 +28,7 @@ from google.cloud import storage
 from document_synth.crossouts import CROSSOUT_MODES
 from document_synth.overcrops import DEFAULT_OVERCROP_RATE
 from document_synth.htr_lines import (
+    HebrewTextSampler,
     _init_bytes_worker,
     generate_shard_tar,
     split_writer_fonts,
@@ -100,8 +101,9 @@ def run_task(args: argparse.Namespace) -> None:
     work_root.mkdir(parents=True, exist_ok=True)
 
     # 1. Stage cleaned HeWiki prose corpus from GCS (once per task)
+    corpus_paths = tuple(args.corpus_file)
     corpus_path: Path | None = None
-    if args.gcs_corpus_uri:
+    if args.gcs_corpus_uri and (not corpus_paths or (task_index == 0 and args.val_lines > 0)):
         corpus_local = work_root / "hewiki_prose.txt"
         if not corpus_local.is_file():
             download_gcs_file(client, args.gcs_corpus_uri, corpus_local)
@@ -142,10 +144,11 @@ def run_task(args: argparse.Namespace) -> None:
         corpus_str = str(corpus_path) if corpus_path is not None else None
         ex: ProcessPoolExecutor | None = None
         if args.workers > 1:
+            sampler = HebrewTextSampler.from_corpus_files(corpus_paths) if corpus_paths else None
             ex = ProcessPoolExecutor(
                 max_workers=int(args.workers),
                 initializer=_init_bytes_worker,
-                initargs=(corpus_str, train_fonts, "train", int(args.jpeg_quality)),
+                initargs=(corpus_str, train_fonts, "train", int(args.jpeg_quality), sampler),
             )
         try:
             for s in pending:
@@ -171,6 +174,7 @@ def run_task(args: argparse.Namespace) -> None:
                     target_lines=int(args.lines_per_shard),
                     fonts=train_fonts,
                     corpus_path=corpus_path,
+                    corpus_paths=corpus_paths,
                     base_seed=shard_seed,
                     texture_split="train",
                     writer_offset=writer_offset,
@@ -281,6 +285,8 @@ def main() -> None:
             "gs://project-71583fab-5cd0-4bba-a6f-orli-train/datasets/_assets/hewiki_prose_v1/hewiki_2500.txt",
         ),
     )
+    p.add_argument("--corpus-file", type=Path, action="append", default=[],
+                   help="UTF-8 Hebrew text source available inside the job container (repeatable, training only)")
     p.add_argument("--num-train-shards", type=int, default=int(os.environ.get("NUM_TRAIN_SHARDS", "40")))
     p.add_argument("--lines-per-shard", type=int, default=int(os.environ.get("LINES_PER_SHARD", "10000")))
     p.add_argument("--val-lines", type=int, default=int(os.environ.get("VAL_LINES", "2000")))

@@ -649,6 +649,7 @@ def render_page_3d(
     framing: str = "full_page",
     polylines_px: list[dict[str, Any]] | None = None,
     char_pts_px: np.ndarray | None = None,
+    preserve_text_detail: bool = False,
 ) -> dict[str, Any]:
     """Render a flat page into a 3D scene and project all targets through a single 3D camera.
 
@@ -662,6 +663,8 @@ def render_page_3d(
     H_p, W_p = alpha_ink.shape
     aspect = float(H_p) / max(float(W_p), 1.0)
     spec = _sample_surface_deformation(rng, geometry_mode, bg_depth, framing, aspect)
+    if preserve_text_detail:
+        spec.cam_tilt_deg = min(spec.cam_tilt_deg, 22.0)
 
     # 1. Build parametric mesh grid (fine enough for smooth silhouette & rolled corners)
     Nx = 36
@@ -730,7 +733,7 @@ def render_page_3d(
 
     if framing == "full_page":
         # Desired page fill fraction of the output frame
-        desired_fill = float(rng.uniform(0.74, 0.90))
+        desired_fill = float(rng.uniform(0.83, 0.91) if preserve_text_detail else rng.uniform(0.74, 0.90))
         ratio = max(span_x / (out_w * desired_fill), span_y / (out_h * desired_fill))
         dist = float(np.clip(2.2 * ratio, 1.05, 5.0))
     else:
@@ -975,7 +978,8 @@ def render_page_3d(
     if spec.cam_tilt_deg > 16.0 and np.any(hit_any):
         z_focus = float(np.median(z_buf[hit_any]))
         z_rel = np.where(hit_any, np.abs(z_buf - z_focus) / max(z_focus, 0.5), 0.0)
-        blur_w = np.clip((z_rel - 0.06) * 2.4 * spec.dof_strength, 0.0, 0.65).astype(np.float32)
+        blur_limit = 0.24 if preserve_text_detail else 0.65
+        blur_w = np.clip((z_rel - 0.06) * 2.4 * spec.dof_strength, 0.0, blur_limit).astype(np.float32)
         if float(blur_w.max()) > 0.08:
             soft_comp = np.stack([gaussian_filter(comp_rgb[:, :, c], sigma=1.35) for c in range(3)], axis=-1)
             comp_rgb = comp_rgb * (1.0 - blur_w[:, :, None]) + soft_comp * blur_w[:, :, None]

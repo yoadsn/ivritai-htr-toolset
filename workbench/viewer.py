@@ -2377,12 +2377,16 @@ def _decode_data_url_image(data_url: str) -> Image.Image | None:
     return Image.open(io.BytesIO(raw_bytes)).convert("RGB")
 
 
-def build_htr_artifact_preview(q: dict) -> dict:
-    """Show verified Hebrew handwriting artifacts with their exact targets."""
+def build_htr_artifact_preview(q: dict, *, corpus_paths: tuple[Path, ...] = ()) -> dict:
+    """Show Hebrew handwriting previews with their exact targets."""
     from dataclasses import replace
 
     from document_synth.crossouts import CROSSOUT_MODES
-    from document_synth.htr_lines import eligible_hebrew_fonts, extract_line_cutout, mixed_token_spec, sample_htr_page_config
+    from document_synth.disfluencies import DEFAULT_OVERWRITE_FACE_RATE, DISFLUENCY_MODES
+    from document_synth.htr_lines import (
+        HebrewTextSampler, eligible_hebrew_fonts, extract_line_cutout,
+        mixed_token_spec, sample_htr_page_config,
+    )
     from document_synth.overcrops import OVERCROP_MODES
     from document_synth.synth import _default_htr_spec, generate_full_page
 
@@ -2392,8 +2396,16 @@ def build_htr_artifact_preview(q: dict) -> dict:
     mode = q.get("case", ["mixed"])[0]
     overcrop = mode == "overcrop"
     mixed_token = mode == "mixed_token"
-    crossout = not (overcrop or mixed_token)
-    if overcrop:
+    text_source = mode == "text_source"
+    disfluency = mode == "disfluency"
+    crossout = not (overcrop or mixed_token or text_source or disfluency)
+    if disfluency:
+        style = q.get("disfluency_mode", ["mixed"])[0]
+        overwrite_face = q.get("overwrite_face", ["mixed"])[0]
+        overwrite_rates = {"mixed": DEFAULT_OVERWRITE_FACE_RATE, "same": 0.0, "alternate": 1.0}
+        if style not in DISFLUENCY_MODES or overwrite_face not in overwrite_rates:
+            raise ValueError("Choose a handwriting disfluency and overwrite font.")
+    elif overcrop:
         style = q.get("crop_mode", ["mixed"])[0]
     elif crossout:
         style = q.get("style", ["auto"])[0]
@@ -2403,10 +2415,19 @@ def build_htr_artifact_preview(q: dict) -> dict:
         raise ValueError("Choose an overcrop direction")
     if crossout and mode not in CROSSOUT_MODES[1:]:
         raise ValueError("Choose an HTR artifact")
+    if text_source:
+        if not corpus_paths:
+            raise ValueError("Enter at least one local text source path.")
+        sampler = HebrewTextSampler.from_corpus_files(corpus_paths)
+        sources = {f"external_corpus:{i}": path.name for i, path in enumerate(corpus_paths, 1)}
     if mixed_token:
         fonts = [f for f in eligible_hebrew_fonts() if set("0123456789-׳") <= set(f["mixed_token_chars"])]
         if not fonts:
             raise ValueError("No handwriting fonts with the required numerals and geresh")
+    elif text_source:
+        fonts = eligible_hebrew_fonts()
+        if not fonts:
+            raise ValueError("No Hebrew handwriting fonts are available.")
     rng = np.random.default_rng(seed)
     render_seed = seed
     for _ in range(8):
@@ -2417,11 +2438,22 @@ def build_htr_artifact_preview(q: dict) -> dict:
         htr_spec = None
         if overcrop:
             htr_spec = {**_default_htr_spec(render_seed), "overcrop_rate": 1.0}
-        elif mixed_token:
-            font = fonts[int(np.random.default_rng(render_seed).integers(len(fonts)))]
+        elif disfluency:
             htr_spec = {
-                **_default_htr_spec(render_seed), "font_archive_path": font["path"], **mixed_token_spec(font, 1.0),
+                **_default_htr_spec(render_seed), "disfluency_mode": style, "disfluency_rate": 0.60,
+                "overwrite_face_rate": overwrite_rates[overwrite_face],
             }
+        elif mixed_token or text_source:
+            font = fonts[int(np.random.default_rng(render_seed).integers(len(fonts)))]
+            if text_source:
+                htr_spec = {
+                    "font_archive_path": font["path"], **sampler.render_text_spec(font),
+                    "skip_skeleton": True, "include_transcript": True,
+                }
+            else:
+                htr_spec = {
+                    **_default_htr_spec(render_seed), "font_archive_path": font["path"], **mixed_token_spec(font, 1.0),
+                }
         page = generate_full_page(cfg, page_w=768, page_h=960, htr_spec=htr_spec)
         crops = []
         if page["transcript"] is not None:
@@ -2429,6 +2461,8 @@ def build_htr_artifact_preview(q: dict) -> dict:
             width, height = page["raster"].size
             for number, line in enumerate(page["htr_lines"], 1):
                 if (crossout and "artifact" not in line) or (mixed_token and "mixed_token" not in line):
+                    continue
+                if disfluency and "disfluency" not in line:
                     continue
                 crop_info = {}
                 cutout = extract_line_cutout(
@@ -2444,18 +2478,25 @@ def build_htr_artifact_preview(q: dict) -> dict:
                         "artifact": line.get("artifact"),
                         **({"overcrop": crop_info} if crop_info else {}),
                         **({"mixed_token": line["mixed_token"]} if mixed_token else {}),
+                        **({"disfluency": line["disfluency"]} if disfluency else {}),
+                        **({"text_source": sources[line["text_source"]]} if text_source else {}),
                         "crop_style": crop_style,
                         "polygon": " ".join(f"{1000*x/width:.2f},{1000*y/height:.2f}" for x, y in line["polygon_px"]),
                     })
             if crops:
                 return {
-                    "config": {"seed": seed, "render_seed": render_seed, "case": mode, "style": style},
+                    "config": {
+                        "seed": seed, "render_seed": render_seed, "case": mode, "style": style,
+                        **({"overwrite_face": overwrite_face} if disfluency else {}),
+                    },
                     "page_image": _data_url(page["raster"]),
                     "transcript": page["transcript"],
                     "lines": crops,
                     "resolved": {key: page["resolved"][key] for key in ("source", "pen", "ruling", "degrade")},
                 }
         render_seed = int(rng.integers(0, 2**31 - 1))
+    if text_source:
+        raise ValueError("No usable line crops from these text sources. Try another seed or check the source text.")
     raise ValueError("No complete page with a usable artifact crop for these settings. Try another seed.")
 
 
@@ -3813,6 +3854,30 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         q = parse_qs(url.query)
         try:
+            if url.path == "/api/htr_text_source_preview":
+                host = urlsplit("//" + self.headers.get("Host", "")).hostname
+                if (
+                    self.client_address[0] not in ("127.0.0.1", "::1")
+                    or host not in ("127.0.0.1", "::1", "localhost")
+                    or self.headers.get("Sec-Fetch-Site") not in (None, "same-origin")
+                ):
+                    return self.respond(403, {"error": "Text source paths are available only in the local workbench."},
+                                        "application/json; charset=utf-8")
+                length = int(self.headers.get("Content-Length", "0"))
+                if self.headers.get_content_type() != "application/json" or not 0 < length <= 64_000:
+                    raise ValueError("Invalid text source request.")
+                payload = json.loads(self.rfile.read(length))
+                paths = payload.get("paths") if isinstance(payload, dict) else None
+                if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+                    raise ValueError("Enter one local text source path per line.")
+                corpus_paths = tuple(HERE.parent / Path(path.strip()).expanduser() for path in paths if path.strip())
+                for path in corpus_paths:
+                    if not path.is_file():
+                        raise ValueError(f"Text source is not a file: {path}")
+                preview = build_htr_artifact_preview(
+                    {"seed": [payload.get("seed", 44)], "case": ["text_source"]}, corpus_paths=corpus_paths,
+                )
+                return self.respond(200, preview, "application/json; charset=utf-8")
             if url.path == "/api/htr_feedback":
                 length = int(self.headers.get("Content-Length", "0"))
                 if not 0 < length <= 10_000_000:
