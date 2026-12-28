@@ -2268,10 +2268,12 @@
             <option value="overcrop">Line overcrop</option>
             <option value="mixed_token">Hebrew letters + digits</option>
             <option value="disfluency">Handwriting disfluencies</option>
+            <option value="insertion">Between-line insertion</option>
+            <option value="spillover">Line-end spillover</option>
             <option value="text_source">Text source</option>
           </select>
         </div>
-        <div class="field" x-show="!['overcrop', 'mixed_token', 'disfluency', 'text_source'].includes(htrCfg.case)">
+        <div class="field" x-show="!['overcrop', 'mixed_token', 'disfluency', 'insertion', 'spillover', 'text_source'].includes(htrCfg.case)">
           <label for="htr-style">Pen mark</label>
           <select id="htr-style" x-model="htrCfg.style" :disabled="htrBusy || htrSaving" @change="loadHtrArtifact()">
             <option value="auto">Mixed</option>
@@ -2291,6 +2293,29 @@
             <option value="vertical">Top and bottom</option>
             <option value="left">Left edge</option>
             <option value="right">Right edge</option>
+          </select>
+        </div>
+        <div class="field" x-show="htrCfg.case === 'insertion'">
+          <label for="htr-insertion-mark">Insertion mark</label>
+          <select id="htr-insertion-mark" x-model="htrCfg.insertion_mark" :disabled="htrBusy || htrSaving"
+                  @change="loadHtrArtifact()">
+            <option value="mixed">Mixed</option>
+            <option value="caret">Small caret</option>
+            <option value="wedge">Sweeping wedge</option>
+            <option value="arrow">Curved arrow</option>
+            <option value="ramp">Rising ramp (RTL)</option>
+          </select>
+        </div>
+        <div class="field" x-show="htrCfg.case === 'insertion'">
+          <label for="htr-insertion-length">Inserted span</label>
+          <select id="htr-insertion-length" x-model="htrCfg.insertion_length" :disabled="htrBusy || htrSaving"
+                  @change="loadHtrArtifact()">
+            <option value="mixed">Mixed · Usually 1–4 words</option>
+            <option value="1">1 word</option>
+            <option value="2">2 words</option>
+            <option value="3">3 words</option>
+            <option value="4">4 words</option>
+            <option value="half">About half a line</option>
           </select>
         </div>
         <div class="field" x-show="htrCfg.case === 'disfluency'">
@@ -2343,7 +2368,7 @@
               </select>
             </div>
             <div class="field">
-              <template x-if="htrLine.disfluency">
+              <template x-if="htrLine.disfluency || htrLine.second_baseline">
                 <p style="font-size:12px;color:var(--muted)" x-text="htrLineLabel(htrLine)"></p>
               </template>
               <label for="htr-note">What should change?</label>
@@ -2409,6 +2434,15 @@
                       <span> (<bdi lang="he" dir="rtl" x-text="htrLine.disfluency.alternate_letter_indices.map(i => htrLine.disfluency.word[i]).join('')"></bdi>)</span>
                     </template>
                   </span>
+                </template>
+              </p>
+            </template>
+            <template x-if="htrLine.second_baseline">
+              <p style="font-size:12px;color:var(--muted)">
+                <strong x-text="htrLine.second_baseline.mode === 'insertion' ? 'Read above' : 'Continue below'"></strong>
+                · <bdi lang="he" dir="rtl" x-text="htrLine.second_baseline.text"></bdi>
+                <template x-if="htrLine.second_baseline.mode === 'insertion'">
+                  <span> · After word <span x-text="htrLine.second_baseline.word_index"></span> from the right</span>
                 </template>
               </p>
             </template>
@@ -5233,8 +5267,10 @@ function inkSepApp() {
     synthDataset: 'stage1',
     htrCfg: {
       seed: htrSeed !== null && /^\d{1,10}$/.test(htrSeed) && Number(htrSeed) < 2**31 ? Number(htrSeed) : 44,
-      case: ['overcrop', 'mixed_token', 'disfluency', 'text_source'].includes(query.get('htr')) ? query.get('htr') : 'mixed',
+      case: ['overcrop', 'mixed_token', 'disfluency', 'insertion', 'spillover', 'text_source'].includes(query.get('htr')) ? query.get('htr') : 'mixed',
       style: 'auto', crop_mode: 'mixed', disfluency_mode: query.get('correction') || 'mixed', overwrite_face: 'mixed',
+      insertion_mark: query.get('mark') || 'mixed',
+      insertion_length: query.get('span') || 'mixed',
     },
     htrDisfluencyLabels: {
       squeezed_letter: 'Skipped letter · squeezed in',
@@ -6230,6 +6266,10 @@ function inkSepApp() {
       if (line.overcrop) return prefix + labelize(line.overcrop.mode) + ' overcrop';
       if (line.mixed_token) return prefix + labelize(line.mixed_token.kind);
       if (line.disfluency) return prefix + this.htrDisfluencyLabels[line.disfluency.mode];
+      if (line.second_baseline) {
+        return prefix + (line.second_baseline.mode === 'insertion'
+          ? 'Insertion · ' + labelize(line.second_baseline.style) : 'Line-end spillover');
+      }
       if (line.text_source) return prefix + line.text_source;
       return prefix + labelize(line.artifact.case) + ' · ' + labelize(line.artifact.style);
     },
@@ -6265,7 +6305,7 @@ function inkSepApp() {
         this.htrSample = data;
         this.htrNote = '';
       } catch (err) {
-        if (this.htrCfg.case === 'text_source') this.htrSample = null;
+        if (['text_source', 'insertion', 'spillover'].includes(this.htrCfg.case)) this.htrSample = null;
         this.htrError = err.message;
       } finally {
         this.htrBusy = false;

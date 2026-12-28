@@ -50,6 +50,45 @@ def imported_names(path: Path) -> set[str]:
 
 
 class TestRepoBoundaries(unittest.TestCase):
+    def test_second_baseline_preview_keeps_the_contiguous_passage(self):
+        for mode, seed, mark, length in (
+            ("insertion", 189950269, "caret", "mixed"),
+            ("insertion", 1954938248, "wedge", "4"),
+            ("insertion", 1954938248, "arrow", "half"),
+            ("insertion", 189950269, "ramp", "1"),
+            ("spillover", 139331633, "mixed", "mixed"),
+        ):
+            with self.subTest(mode=mode, mark=mark, length=length):
+                preview = viewer.build_htr_artifact_preview({
+                    "case": [mode], "seed": [str(seed)], "insertion_mark": [mark],
+                    "insertion_length": [length],
+                })
+                transcript = preview["transcript"].splitlines()
+                punctuation = str.maketrans("", "", ".,")
+                passage = viewer._SECOND_BASELINE_PASSAGE.translate(punctuation).split()
+                rendered = " ".join(transcript).translate(punctuation).split()
+                self.assertEqual(rendered, passage[:len(rendered)])
+                self.assertTrue(preview["lines"])
+                for line in preview["lines"]:
+                    edit = line["second_baseline"]
+                    words = line["text"].split()
+                    start = edit["word_index"]
+                    end = start + len(edit["text"].split())
+                    self.assertEqual(edit["mode"], mode)
+                    self.assertEqual(" ".join(words[start:end]), edit["text"])
+                    self.assertEqual(transcript[line["number"] - 1], line["text"])
+                    self.assertGreater(start, 0)
+                    if mode == "insertion":
+                        self.assertEqual(edit["style"], mark)
+                        self.assertLess(end, len(words))
+                        if length == "4":
+                            self.assertEqual(end - start, 4)
+                        if length == "half":
+                            self.assertGreaterEqual(end - start, 3)
+                    else:
+                        self.assertEqual(end, len(words))
+                    self.assertEqual(len(line["polygon"].split()), 32)
+
     def test_htr_overwrite_preview_keeps_intended_text_and_saves_review(self):
         query = {"case": ["disfluency"], "disfluency_mode": ["overwrite_run"], "seed": ["44"]}
         mixed = viewer.build_htr_artifact_preview(query)

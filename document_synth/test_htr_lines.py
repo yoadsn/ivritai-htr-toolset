@@ -31,6 +31,7 @@ from document_synth.htr_lines import (
     split_writer_fonts,
 )
 from document_synth.overcrops import DEFAULT_OVERCROP_RATE, measure_overcrop
+from document_synth.second_baseline import _insertion_mark, place_second_baseline
 from document_synth.synth import (
     SynthConfig, _apply_pen_physics, _hebrew_font_bytes, _htr_word_to_visual, _load_pil_font,
     _sample_mixed_htr_token, generate_full_page,
@@ -38,6 +39,36 @@ from document_synth.synth import (
 
 
 class TestHtrLines(unittest.TestCase):
+    def test_ramp_rises_left_from_gap_without_returning_to_the_row(self):
+        mask, x0, _ = _insertion_mark(np.random.default_rng(44), "ramp", (300, 120), 310, 36, 24, 3)
+        rows, cols = np.nonzero(np.asarray(mask))
+        upper = cols[rows <= rows.min() + 2] + x0
+        foot = cols[rows >= rows.max() - 2] + x0
+        self.assertLess(upper.max(), 285)
+        self.assertLessEqual(abs(float(np.median(foot)) - 300), 2)
+        self.assertGreater(rows.max() - rows.min(), 24)
+
+    def test_long_insertion_keeps_a_local_mark_close_to_the_writing(self):
+        ss = 2
+        font = _load_pil_font(
+            _hebrew_font_bytes(eligible_hebrew_fonts()[0]["path"]), 60, layout_engine=ImageFont.Layout.BASIC,
+        )
+        text = "הילדים התעכבו בדרך לבית הספר"
+        for style in ("caret", "wedge", "arrow"):
+            with self.subTest(style=style):
+                tiles = place_second_baseline(
+                    np.random.default_rng(44), Image.new("L", (1200, 200)), text, font, _htr_word_to_visual, ss,
+                    x_limits=(10, 590), y_limits=(12, 88), anchor_x=300, stroke_px=1.5, mark=style,
+                )
+                self.assertIsNotNone(tiles)
+                _, _, (left, _, right, phrase_bottom) = tiles[0][1:]
+                _, _, (mark_left, mark_top, mark_right, mark_bottom) = tiles[1][1:]
+                self.assertLess(mark_right - mark_left, (right - left) * 0.40)
+                self.assertLess(mark_left, 300)
+                self.assertGreater(mark_right, 300)
+                self.assertLess(abs(mark_top - phrase_bottom), 3)
+                self.assertLess(88 - mark_bottom, 2)
+
     def test_partial_reink_samples_a_new_gradient_for_each_letter(self):
         font = _load_pil_font(
             _hebrew_font_bytes(eligible_hebrew_fonts()[0]["path"]), 54, layout_engine=ImageFont.Layout.BASIC,

@@ -2377,6 +2377,17 @@ def _decode_data_url_image(data_url: str) -> Image.Image | None:
     return Image.open(io.BytesIO(raw_bytes)).convert("RGB")
 
 
+_SECOND_BASELINE_PASSAGE = (
+    "ביום שישי בבוקר יצאנו מוקדם מהבית והלכנו ברגל אל השוק. בדרך פגשנו את השכנה שלנו ליד תחנת האוטובוס "
+    "והיא סיפרה שהדוכן של הירקות עבר זמנית לקצה הרחוב. כשהגענו לשם כבר עמדו כמה אנשים בתור, אבל המוכר "
+    "עדיין סידר את הארגזים על השולחן. חיכינו ליד הכניסה וקראנו את השלט החדש שתלו מעל הדלת. "
+    "לפני שחזרנו הביתה קנינו גם כיכר לחם ועברנו בגינה הציבורית. הילדים רצו לראות אם המים עדיין זורמים "
+    "במזרקה, ואנחנו ישבנו כמה דקות על הספסל בצל. אחר כך אספנו את השקיות והמשכנו בשביל הצר שעובר לאורך הגדר. "
+    "כשהגענו סוף סוף הביתה מצאנו על המדרגה מכתב שהשליח השאיר בשבילנו. הנחנו את הדברים על השולחן ופתחנו "
+    "את המכתב יחד, כי רצינו לדעת אם הטיול שתכננו לשבוע הבא עדיין מתקיים."
+)
+
+
 def build_htr_artifact_preview(q: dict, *, corpus_paths: tuple[Path, ...] = ()) -> dict:
     """Show Hebrew handwriting previews with their exact targets."""
     from dataclasses import replace
@@ -2384,10 +2395,11 @@ def build_htr_artifact_preview(q: dict, *, corpus_paths: tuple[Path, ...] = ()) 
     from document_synth.crossouts import CROSSOUT_MODES
     from document_synth.disfluencies import DEFAULT_OVERWRITE_FACE_RATE, DISFLUENCY_MODES
     from document_synth.htr_lines import (
-        HebrewTextSampler, eligible_hebrew_fonts, extract_line_cutout,
+        ExternalCorpus, HebrewTextSampler, eligible_hebrew_fonts, extract_line_cutout,
         mixed_token_spec, sample_htr_page_config,
     )
     from document_synth.overcrops import OVERCROP_MODES
+    from document_synth.second_baseline import INSERTION_LENGTHS, INSERTION_MARKS
     from document_synth.synth import _default_htr_spec, generate_full_page
 
     seed = int(q.get("seed", ["44"])[0])
@@ -2398,7 +2410,8 @@ def build_htr_artifact_preview(q: dict, *, corpus_paths: tuple[Path, ...] = ()) 
     mixed_token = mode == "mixed_token"
     text_source = mode == "text_source"
     disfluency = mode == "disfluency"
-    crossout = not (overcrop or mixed_token or text_source or disfluency)
+    second_baseline = mode in ("insertion", "spillover")
+    crossout = not (overcrop or mixed_token or text_source or disfluency or second_baseline)
     if disfluency:
         style = q.get("disfluency_mode", ["mixed"])[0]
         overwrite_face = q.get("overwrite_face", ["mixed"])[0]
@@ -2407,6 +2420,15 @@ def build_htr_artifact_preview(q: dict, *, corpus_paths: tuple[Path, ...] = ()) 
             raise ValueError("Choose a handwriting disfluency and overwrite font.")
     elif overcrop:
         style = q.get("crop_mode", ["mixed"])[0]
+    elif mode == "insertion":
+        style = q.get("insertion_mark", ["mixed"])[0]
+        insertion_length = q.get("insertion_length", ["mixed"])[0]
+        if style not in INSERTION_MARKS:
+            raise ValueError("Choose an insertion mark.")
+        if insertion_length not in INSERTION_LENGTHS:
+            raise ValueError("Choose an inserted span length.")
+    elif mode == "spillover":
+        style = "unmarked"
     elif crossout:
         style = q.get("style", ["auto"])[0]
     else:
@@ -2420,17 +2442,19 @@ def build_htr_artifact_preview(q: dict, *, corpus_paths: tuple[Path, ...] = ()) 
             raise ValueError("Enter at least one local text source path.")
         sampler = HebrewTextSampler.from_corpus_files(corpus_paths)
         sources = {f"external_corpus:{i}": path.name for i, path in enumerate(corpus_paths, 1)}
+    elif second_baseline:
+        sampler = HebrewTextSampler(external_corpora=(ExternalCorpus((_SECOND_BASELINE_PASSAGE,), (0,)),))
     if mixed_token:
         fonts = [f for f in eligible_hebrew_fonts() if set("0123456789-׳") <= set(f["mixed_token_chars"])]
         if not fonts:
             raise ValueError("No handwriting fonts with the required numerals and geresh")
-    elif text_source:
+    elif text_source or second_baseline:
         fonts = eligible_hebrew_fonts()
         if not fonts:
             raise ValueError("No Hebrew handwriting fonts are available.")
     rng = np.random.default_rng(seed)
     render_seed = seed
-    for _ in range(8):
+    for _ in range(16 if second_baseline else 8):
         base, _, _, _ = sample_htr_page_config(np.random.default_rng(render_seed), seed=render_seed)
         cfg = replace(base, crossouts=mode if crossout else "off",
                       crossout_style=style if crossout else "auto", crossout_rate=0.38,
@@ -2443,6 +2467,15 @@ def build_htr_artifact_preview(q: dict, *, corpus_paths: tuple[Path, ...] = ()) 
                 **_default_htr_spec(render_seed), "disfluency_mode": style, "disfluency_rate": 0.60,
                 "overwrite_face_rate": overwrite_rates[overwrite_face],
             }
+        elif second_baseline:
+            font = fonts[int(np.random.default_rng(render_seed).integers(len(fonts)))]
+            htr_spec = {
+                "font_archive_path": font["path"], **sampler.render_text_spec(font),
+                "line_spacing_range": (52, 72), "second_baseline_mode": mode,
+                "second_baseline_rate": 0.65, "insertion_mark": style, "include_transcript": True,
+            }
+            if mode == "insertion":
+                htr_spec["insertion_length"] = insertion_length
         elif mixed_token or text_source:
             font = fonts[int(np.random.default_rng(render_seed).integers(len(fonts)))]
             if text_source:
@@ -2454,7 +2487,9 @@ def build_htr_artifact_preview(q: dict, *, corpus_paths: tuple[Path, ...] = ()) 
                 htr_spec = {
                     **_default_htr_spec(render_seed), "font_archive_path": font["path"], **mixed_token_spec(font, 1.0),
                 }
-        page = generate_full_page(cfg, page_w=768, page_h=960, htr_spec=htr_spec)
+        # Long forced insertions need room for several words on both baselines.
+        page_w = 1088 if mode == "insertion" and insertion_length in ("3", "4", "half") else 768
+        page = generate_full_page(cfg, page_w=page_w, page_h=960, htr_spec=htr_spec)
         crops = []
         if page["transcript"] is not None:
             crop_rng = np.random.default_rng(render_seed)
@@ -2463,6 +2498,8 @@ def build_htr_artifact_preview(q: dict, *, corpus_paths: tuple[Path, ...] = ()) 
                 if (crossout and "artifact" not in line) or (mixed_token and "mixed_token" not in line):
                     continue
                 if disfluency and "disfluency" not in line:
+                    continue
+                if second_baseline and "second_baseline" not in line:
                     continue
                 crop_info = {}
                 cutout = extract_line_cutout(
@@ -2478,7 +2515,8 @@ def build_htr_artifact_preview(q: dict, *, corpus_paths: tuple[Path, ...] = ()) 
                         "artifact": line.get("artifact"),
                         **({"overcrop": crop_info} if crop_info else {}),
                         **({"mixed_token": line["mixed_token"]} if mixed_token else {}),
-                        **({"disfluency": line["disfluency"]} if disfluency else {}),
+                         **({"disfluency": line["disfluency"]} if disfluency else {}),
+                         **({"second_baseline": line["second_baseline"]} if second_baseline else {}),
                         **({"text_source": sources[line["text_source"]]} if text_source else {}),
                         "crop_style": crop_style,
                         "polygon": " ".join(f"{1000*x/width:.2f},{1000*y/height:.2f}" for x, y in line["polygon_px"]),
@@ -2488,6 +2526,7 @@ def build_htr_artifact_preview(q: dict, *, corpus_paths: tuple[Path, ...] = ()) 
                     "config": {
                         "seed": seed, "render_seed": render_seed, "case": mode, "style": style,
                         **({"overwrite_face": overwrite_face} if disfluency else {}),
+                        **({"insertion_length": insertion_length} if mode == "insertion" else {}),
                     },
                     "page_image": _data_url(page["raster"]),
                     "transcript": page["transcript"],

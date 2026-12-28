@@ -240,8 +240,8 @@ def draw_crossout(
     return (*tuple(points.min(axis=0) - pad), *tuple(points.max(axis=0) + pad))
 
 
-def draw_replacement(rng, canvas, text, bounds, font, to_visual, ss):
-    """Place smaller handwriting over the cancelled span, using the same writer and ink."""
+def handwritten_phrase_mask(text, font, to_visual):
+    """Draw words in RTL order with the same font as the main row."""
     visual = " ".join(to_visual(word) for word in reversed(text.split()))
     l, t, r, b = font.getbbox(visual)
     if r <= l or b <= t:
@@ -251,7 +251,14 @@ def draw_replacement(rng, canvas, text, bounds, font, to_visual, ss):
     ink = glyph.getbbox()
     if ink is None:
         return None
-    glyph = glyph.crop(ink)
+    return glyph.crop(ink)
+
+
+def draw_replacement(rng, canvas, text, bounds, font, to_visual, ss):
+    """Place smaller handwriting over the cancelled span, using the same writer and ink."""
+    glyph = handwritten_phrase_mask(text, font, to_visual)
+    if glyph is None:
+        return None
     x0, y0, x1, y1 = (value * ss for value in bounds)
     scale = min(float(rng.uniform(0.63, 0.88)), (x1 - x0) * 1.06 / glyph.width)
     glyph = glyph.resize((max(1, round(glyph.width * scale)), max(1, round(glyph.height * scale))),

@@ -921,6 +921,8 @@ def _render_htr_lines_onto_canvas(
     correction_mode = htr_spec.get("disfluency_mode", "mixed")
     alternate_font = htr_spec.get("disfluency_font")
     overwrite_face_rng = htr_spec.get("overwrite_face_rng")
+    second_baseline_rng = htr_spec.get("second_baseline_rng")
+    second_baseline_mode = htr_spec.get("second_baseline_mode")
     raw_htr_lines: list[dict] = []
     if safe_x1 - safe_x0 < max(80.0, line_spacing * 2.2):
         return raw_htr_lines
@@ -928,6 +930,7 @@ def _render_htr_lines_onto_canvas(
     page_words = None
     pending_words = []
     max_line_words = 14
+    last_secondary_row = -2
     if sample_page_words_fn is not None:
         page_words, text_source = sample_page_words_fn(rng)
 
@@ -939,10 +942,16 @@ def _render_htr_lines_onto_canvas(
             ref_top_rel = float(rbb_top[1])
     except Exception:
         ref_top_rel = None
+    if second_baseline_mode == "spillover":
+        min_hebrew_top = min(font.getbbox(char)[1] for char in "אבגדהוזחטיכלמנסעפצקרשתךםןףץ")
 
-    for base_y in line_ys:
+    for row_index, base_y in enumerate(line_ys):
         if rng.random() < 0.05:
             continue
+        # Leave an ordinary row between examples so the adjacent crop doesn't
+        # show a second, unrelated correction as context.
+        secondary = (second_baseline_rng is not None and row_index > last_secondary_row + 1
+                     and second_baseline_rng.random() < htr_spec["second_baseline_rate"])
         span_x = safe_x1 - safe_x0
         rm_jitter = float(rng.uniform(0.0, min(26.0, 0.04 * span_x)))
         line_right = safe_x1 - rm_jitter
@@ -952,6 +961,8 @@ def _render_htr_lines_onto_canvas(
         else:
             budget_frac = float(rng.uniform(0.74, 0.98))
         budget_px = max(line_spacing * 2.0, (line_right - safe_x0) * budget_frac)
+        if secondary and second_baseline_mode == "spillover":
+            budget_px = line_right - safe_x0
         line_left_lim = max(safe_x0, line_right - budget_px)
 
         if page_words is not None:
@@ -984,7 +995,8 @@ def _render_htr_lines_onto_canvas(
         # Fit whole logical Hebrew words right-to-left without ever clipping a word
         fitted: list[tuple[str, str, tuple[int, int, int, int], float]] = []
         used_ss = 0.0
-        for w_log in cand_words:
+        overflow_at = None
+        for candidate_index, w_log in enumerate(cand_words):
             if not w_log:
                 continue
             w_vis = _htr_word_to_visual(w_log)
@@ -999,6 +1011,7 @@ def _render_htr_lines_onto_canvas(
             bw = float(bb[2] - bb[0])
             gap_before = space_px * float(rng.uniform(0.76, 1.32)) if fitted else 0.0
             if used_ss + gap_before + bw > budget_ss:
+                overflow_at = candidate_index
                 break
             fitted.append((w_log, w_vis, bb, gap_before))
             used_ss += gap_before + bw
@@ -1044,7 +1057,8 @@ def _render_htr_lines_onto_canvas(
 
         # Render all words of this line into temporary buffers FIRST so any failure leaves zero orphan ink
         staged: list[tuple[Image.Image, int, int, float, float, float, float, float]] = []
-        track_glyphs = mixed_meta is None and edit is None and correction is None and overcrop_rng is not None
+        track_glyphs = (not secondary and mixed_meta is None and edit is None
+                        and correction is None and overcrop_rng is not None)
         glyph_points = [] if track_glyphs and overcrop_rng.random() < overcrop_rate else None
         cursor_r = line_right * ss
         ok_line = True
@@ -1150,6 +1164,76 @@ def _render_htr_lines_onto_canvas(
         if not ok_line or not staged:
             continue
 
+        secondary_meta = None
+        secondary_tiles = []
+        if secondary and edit is None and correction is None and mixed_meta is None and len(staged) >= 3:
+            from document_synth.second_baseline import (
+                INSERTION_MARKS, choose_insertion_span, insertion_tip_level, place_second_baseline,
+            )
+
+            sec_rng = second_baseline_rng
+            span = None
+            if second_baseline_mode == "insertion" and raw_htr_lines:
+                span = choose_insertion_span(sec_rng, fitted, htr_spec.get("insertion_length", "mixed"))
+            if span:
+                start_word, stop_word = span
+                right_word, left_word = staged[start_word - 1], staged[stop_word]
+                # Close the space occupied by the inserted words, retaining a normal gap.
+                shift_px = round((staged[start_word][5] - left_word[5]) * ss)
+                shift = shift_px / ss
+                anchor_x = (right_word[3] + left_word[5] + shift) / 2
+                mark = htr_spec.get("insertion_mark", "mixed")
+                if mark == "mixed":
+                    mark = str(sec_rng.choice(INSERTION_MARKS[1:], p=[0.47, 0.28, 0.15, 0.10]))
+                text = " ".join(unit[0] for unit in fitted[start_word:stop_word])
+                main_words = staged[:start_word] + [
+                    (img, px + shift_px, py, left + shift, top, right + shift, bot, baseline)
+                    for img, px, py, left, top, right, bot, baseline in staged[stop_word:]
+                ]
+                tip_y = insertion_tip_level(right_word, left_word, ss)
+                pose_seed = int(sec_rng.integers(0, 2**32))
+                for rise in (0, 1.5, 3.0):
+                    secondary_tiles = place_second_baseline(
+                        np.random.default_rng(pose_seed), canvas, text, font, _htr_word_to_visual, ss,
+                        x_limits=(safe_x0, line_right),
+                        y_limits=(base_y - line_spacing * 0.99, tip_y - rise),
+                        anchor_x=anchor_x, stroke_px=htr_spec["stroke_px"], mark=mark, parent_words=main_words,
+                    )
+                    if secondary_tiles:
+                        break
+                if secondary_tiles:
+                    staged = main_words
+                    secondary_meta = {"mode": "insertion", "style": mark, "text": text, "word_index": start_word}
+            elif (second_baseline_mode == "spillover" and overflow_at is not None
+                  and staged[-1][3] - safe_x0 < 0.95 * line_spacing):
+                tail_x = max(safe_x0 + sec_rng.uniform(0.04, 0.15) * line_spacing,
+                             staged[-1][3] - sec_rng.uniform(0.35, 0.65) * line_spacing)
+                right = min(line_right, tail_x + sec_rng.uniform(1.35, 2.75) * line_spacing)
+                bottom = max(word[6] for word in staged if word[3] < right)
+                next_y = line_ys[row_index + 1] if row_index + 1 < len(line_ys) else base_y + line_spacing
+                # Estimate the earliest possible start of the next row's tall letters.
+                next_top = next_y + min_hebrew_top / ss
+                if hang_mode and hang_top and ref_top_rel is not None:
+                    next_top -= ref_top_rel / ss
+                elif hang_mode and baseline_y_rel is not None:
+                    next_top -= baseline_y_rel / ss
+                else:
+                    next_top -= base_font_px * 0.90
+                lower_limit = min(next_top - 4, base_y + line_spacing * 0.82, H - 6)
+                count = 2 if sec_rng.random() < 0.30 else 1
+                for take in range(min(count, len(cand_words) - overflow_at), 0, -1):
+                    tail = cand_words[overflow_at:overflow_at + take]
+                    text = " ".join(tail)
+                    secondary_tiles = place_second_baseline(
+                        sec_rng, canvas, text, font, _htr_word_to_visual, ss,
+                        x_limits=(tail_x, right), y_limits=(bottom + 1, lower_limit),
+                        anchor_x=staged[-1][3] + 0.10 * line_spacing, stroke_px=htr_spec["stroke_px"],
+                    )
+                    if secondary_tiles:
+                        secondary_meta = {"mode": "spillover", "text": text, "word_index": len(fitted)}
+                        gt_text += " " + text
+                        break
+
         words_lr = sorted(staged, key=lambda word: word[3])
         x_min_l = min(word[3] for word in words_lr)
         x_max_l = max(word[5] for word in words_lr)
@@ -1160,6 +1244,14 @@ def _render_htr_lines_onto_canvas(
 
         artifact = None
         extra_bounds = []
+        if secondary_meta:
+            last_secondary_row = row_index
+        # A failed placement leaves the parent row and corpus cursor untouched.
+        for mask, px, py, bounds in secondary_tiles or ():
+            dst = canvas.crop((px, py, px + mask.width, py + mask.height))
+            merged = Image.fromarray(np.maximum(np.asarray(dst), np.asarray(mask)), mode="L")
+            canvas.paste(merged, (px, py))
+            extra_bounds.append(bounds)
         if edit is not None:
             deleted_words = staged[start:stop]
             bounds = (
@@ -1218,16 +1310,29 @@ def _render_htr_lines_onto_canvas(
             # A false start adds one ink unit that is not a source word. It
             # can also push some fitted words onto the following row.
             consumed = len(fitted) - int(edit is not None and case == "false_start")
+            if secondary_meta and secondary_meta["mode"] == "spillover":
+                consumed += len(secondary_meta["text"].split())
             del pending_words[:consumed]
 
         w_cx = np.array([0.5 * (s[3] + s[5]) for s in words_lr], dtype=np.float32)
         w_yb = np.array([s[7] for s in words_lr], dtype=np.float32)
-        xs = np.linspace(
-            min([x_min_l] + [box[0] for box in extra_bounds]),
-            max([x_max_l] + [box[2] for box in extra_bounds]),
-            16,
-            dtype=np.float32,
-        )
+        contour_left = min([x_min_l] + [box[0] for box in extra_bounds])
+        contour_right = max([x_max_l] + [box[2] for box in extra_bounds])
+        if secondary_meta:
+            # Pin the shoulders and edges of the extra ink while retaining the
+            # fixed sample count used by both page projection paths.
+            step = 0.16 * line_spacing
+            knots = sorted({
+                contour_left, contour_right,
+                *(float(np.clip(x, contour_left, contour_right))
+                  for left, _, right, _ in extra_bounds for x in (left - step, left, right, right + step)),
+            })
+            while len(knots) < 16:
+                i = int(np.argmax(np.diff(knots)))
+                knots.insert(i + 1, (knots[i] + knots[i + 1]) / 2)
+            xs = np.array(knots, dtype=np.float32)
+        else:
+            xs = np.linspace(contour_left, contour_right, 16, dtype=np.float32)
         base_ys = np.interp(xs, w_cx, w_yb).astype(np.float32)
         line_asc = max(4.0, max(s[7] - s[4] for s in words_lr) + 1.5)
         line_desc = max(2.0, max(s[6] - s[7] for s in words_lr) + 1.5)
@@ -1235,11 +1340,23 @@ def _render_htr_lines_onto_canvas(
         top_pts = np.stack([xs, base_ys - line_asc], axis=-1).astype(np.float32)
         base_pts = np.stack([xs, base_ys], axis=-1).astype(np.float32)
         bot_pts = np.stack([xs, base_ys + line_desc], axis=-1).astype(np.float32)
+        if secondary_meta:
+            # Each segment's two vertices enclose all main-row ink crossing
+            # that segment. A distant descender need not widen the whole crop.
+            for i in range(len(xs)):
+                x0, x1 = xs[max(0, i - 1)], xs[min(len(xs) - 1, i + 1)]
+                nearby = [word for word in words_lr if word[3] <= x1 and word[5] >= x0]
+                top_pts[i, 1] = min([base_ys[i] - 4, *(word[4] - 1.5 for word in nearby)])
+                bot_pts[i, 1] = max([base_ys[i] + 2, *(word[6] + 1.5 for word in nearby)])
         for left, top, right, bottom in extra_bounds:
             # Widen the local crop band on both sides of the edit so interpolation
             # between contour samples also includes the ends of the added ink.
-            lo = max(0, int(np.searchsorted(xs, left, side="right")) - 1)
-            hi = min(len(xs), int(np.searchsorted(xs, right)) + 1)
+            if secondary_meta:
+                lo = int(np.searchsorted(xs, left - 0.001))
+                hi = int(np.searchsorted(xs, right + 0.001, side="right"))
+            else:
+                lo = max(0, int(np.searchsorted(xs, left, side="right")) - 1)
+                hi = min(len(xs), int(np.searchsorted(xs, right)) + 1)
             top_pts[lo:hi, 1] = np.minimum(top_pts[lo:hi, 1], top - 2)
             bot_pts[lo:hi, 1] = np.maximum(bot_pts[lo:hi, 1], bottom + 2)
         # Leftmost word center (last logical word) and rightmost word center (first logical word)
@@ -1252,6 +1369,9 @@ def _render_htr_lines_onto_canvas(
             ],
             dtype=np.float32,
         )
+        if secondary_meta and secondary_meta["mode"] == "spillover":
+            left, top, right, bottom = extra_bounds[0]
+            end_pts[0] = (left + (right - left) * 0.20, (top + bottom) / 2)
 
         raw_htr_lines.append(
             {
@@ -1268,6 +1388,7 @@ def _render_htr_lines_onto_canvas(
                 **({"glyph_points": np.concatenate(glyph_points)} if glyph_points else {}),
                 **({"artifact": artifact} if artifact is not None else {}),
                 **({"disfluency": correction_meta} if correction_meta is not None else {}),
+                **({"second_baseline": secondary_meta} if secondary_meta else {}),
             }
         )
         if baselines_out is not None and len(line_word_anchors) >= 2:
@@ -5371,6 +5492,7 @@ def _finalize_htr_lines(
                 **({"disfluency": item["disfluency"]} if "disfluency" in item else {}),
                 **({"glyph_points": item["glyph_points"]} if "glyph_points" in item else {}),
                 **({"artifact": item["artifact"]} if "artifact" in item else {}),
+                **({"second_baseline": item["second_baseline"]} if "second_baseline" in item else {}),
                 "_sort_y": float(np.median(base_pts[:, 1])),
             }
         )
@@ -5745,6 +5867,9 @@ def _render_scene(
             "mixed_token_rng": np.random.default_rng([cfg.seed, 0xB1D1]) if htr_spec.get("mixed_token_rate") else None,
             "disfluency_rng": np.random.default_rng([cfg.seed, 0xD15F]) if htr_spec.get("disfluency_rate") else None,
             "disfluency_seed": cfg.seed,
+            "second_baseline_rng": (
+                np.random.default_rng([cfg.seed, 0x2BA5E]) if htr_spec.get("second_baseline_rate") else None
+            ),
             "stroke_px": stroke_px,
         }
     source_desc = domain_resolved
