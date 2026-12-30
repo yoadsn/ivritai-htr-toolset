@@ -64,6 +64,30 @@ enter one path per line. The workbench prefills the local sentence file at
 `data/heb-text-sources/2073683.sentences.txt` and shows which file supplied
 each crop.
 
+## Browse a sharded dataset locally
+
+Run the read-only viewer with a local manifest path or a `gs://` manifest URI:
+
+```sh
+uv sync --extra viewer
+uv run python -m document_synth.dataset_viewer gs://BUCKET/datasets/DATASET/manifest.json
+```
+
+Open `http://127.0.0.1:8765`. The server binds only to loopback and uses
+Application Default Credentials (ADC) by default; the browser never receives credentials.
+Select an ADC credential with `GOOGLE_APPLICATION_CREDENTIALS` before starting
+the server, or configure the local ADC using `gcloud auth application-default
+login`. The active `gcloud` account and ADC are separate; switching one does
+not automatically switch the other. Alternatively, pass `--gcloud-account
+you@example.com` to use that account's `gcloud` login instead of ADC. No
+additional credentials are needed for local manifests and local shard paths.
+
+The viewer loads labels on demand for the selected split and shard. For GCS it
+downloads the selected uncompressed tar to a temporary cache on first image
+request (about 300 MB for the page shards), reuses it within the shard, and
+replaces it on shard changes. The cache is removed on normal server exit.
+Filters and search apply only to the selected shard.
+
 ## Review Hebrew HTR artifacts
 
 Open **Synth Lab → Hebrew HTR · Artifacts** in `python -m workbench.viewer`.

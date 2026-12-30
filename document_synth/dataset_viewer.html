@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HTR dataset viewer</title>
+<style>
+  :root { font: 15px system-ui,sans-serif; color: #1c2925; background: #f2f3ee; }
+  body { max-width: 1500px; margin: auto; padding: 20px; }
+  h1 { margin: 0 0 5px; } p { margin: 6px 0; } .muted { color: #53645b; overflow-wrap: anywhere; }
+  .controls, article { background: white; border: 1px solid #d5ddd6; border-radius: 10px; padding: 12px; }
+  .controls { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; position: sticky; top: 0; z-index: 1; box-shadow: 0 3px 15px #1c292512; }
+  label { display: grid; gap: 4px; font-size: .83rem; } input, select, button { font: inherit; padding: 7px; }
+  button { cursor: pointer; } .search { flex: 1; min-width: 160px; }
+  article { margin-top: 15px; } h2 { font: 600 .9rem ui-monospace,monospace; overflow-wrap: anywhere; }
+  .columns { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 16px; }
+  .page { position: relative; align-self: start; cursor: zoom-in; }
+  .page img { display: block; width: 100%; height: auto; }
+  svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  polygon { fill: #eb813824; stroke: #ea6e1a; stroke-width: 2; vector-effect: non-scaling-stroke; }
+  polygon.host { fill: none; stroke: #3b82f6; stroke-dasharray: 4 3; }
+  body:not(.show-edits) svg { display: none; }
+  .transcript { white-space: pre-wrap; overflow-wrap: anywhere; background: #f7f8f4; border-radius: 7px; padding: 12px; line-height: 1.6; font-size: 1.1rem; }
+  .meta { color: #53645b; font-size: .85rem; overflow-wrap: anywhere; }
+  details pre { overflow: auto; max-height: 30em; white-space: pre-wrap; font-size: .75rem; }
+  dialog { max-width: 96vw; max-height: 95vh; border: 0; padding: 10px; }
+  dialog img { max-width: 100%; display: block; } dialog button { position: sticky; top: 0; }
+  #status { flex: 1; min-width: 160px; }
+  @media(max-width:760px) { body { padding: 10px; } .columns { grid-template-columns: 1fr; } }
+</style>
+<header><h1>HTR dataset viewer</h1><p id="manifest" class="muted"></p>
+  <p class="muted">Filters search the selected shard. A GCS archive is downloaded locally the first time you view a shard.</p></header>
+<section class="controls">
+  <label>Split<select id="split"></select></label>
+  <label>Shard<select id="shard"></select></label>
+  <label>Layout<select id="layout"><option value="">All layouts</option></select></label>
+  <label>Artifact<select id="artifact"><option value="">All artifacts</option></select></label>
+  <label class="search">Search this shard<input id="query" type="search" placeholder="ID, text, writer or source"></label>
+  <label><span>Overlays</span><span><input id="edits" type="checkbox"> Outline edits</span></label>
+  <button id="prev">Previous</button><button id="next">Next</button>
+  <span id="status" aria-live="polite"></span>
+</section>
+<main id="pages"></main>
+<dialog id="zoom"><button id="close">Close</button><img alt="Enlarged handwriting"></dialog>
+<script>
+  const el = id => document.getElementById(id);
+  let dataset, rows = [], selected = [], page = 0, serial = 0;
+  const perPage = 12;
+  async function get(url) {
+    const res = await fetch(url), data = await res.json();
+    if (!res.ok) throw new Error(data.error || res.statusText);
+    return data;
+  }
+  function option(value, text) { return new Option(text, value); }
+  function queryBase() {
+    return new URLSearchParams({split: el('split').value, shard: el('shard').value});
+  }
+  function showError(error) { el('status').textContent = error.message; }
+  function loadShards() {
+    el('shard').replaceChildren(...dataset.splits[el('split').value].map(
+      (s, i) => option(i, `${s.id} · ${s.count.toLocaleString()} samples`)));
+    loadRows();
+  }
+  async function loadRows() {
+    const request = ++serial;
+    el('pages').replaceChildren();
+    el('status').textContent = 'Loading shard labels…';
+    try {
+      const data = await get('/api/rows?' + queryBase());
+      if (request !== serial) return;
+      rows = data.map((row, index) => ({...row, _index: index}));
+      el('layout').replaceChildren(option('', 'All layouts'),
+        ...[...new Set(rows.map(r => r.layout).filter(Boolean))].sort().map(x => option(x, x)));
+      el('artifact').replaceChildren(option('', 'All artifacts'), option('clean', 'Clean'),
+        ...[...new Set(rows.flatMap(r => r.artifacts || []))].sort().map(x => option(x, x)));
+      filter();
+    } catch (error) { if (request === serial) showError(error); }
+  }
+  function filter() {
+    const q = el('query').value.trim().toLocaleLowerCase(), layout = el('layout').value, art = el('artifact').value;
+    selected = rows.filter(row => (!layout || row.layout === layout) &&
+      (!art || (art === 'clean' ? !(row.artifacts || []).length : (row.artifacts || []).includes(art))) &&
+      (!q || [row.id,row.text,row.writer,row.source,...(row.sources || [])].join(' ').toLocaleLowerCase().includes(q)));
+    page = 0; render();
+  }
+  function addPolygons(svg, points, cls) {
+    if (!points || points.length < 3) return;
+    const poly = document.createElementNS('http://www.w3.org/2000/svg','polygon');
+    poly.setAttribute('points', points.map(p => p.join(',')).join(' '));
+    if (cls) poly.setAttribute('class', cls);
+    svg.append(poly);
+  }
+  function makeCard(row) {
+    const article = document.createElement('article'), title = document.createElement('h2');
+    title.textContent = row.id; article.append(title);
+    const meta = document.createElement('p'); meta.className = 'meta';
+    meta.textContent = [row.layout, row.writer, row.source, ...(row.artifacts || [])].filter(Boolean).join(' · ');
+    article.append(meta);
+    const columns = document.createElement('div'); columns.className = 'columns';
+    const frame = document.createElement('div'); frame.className = 'page';
+    const image = document.createElement('img'), params = queryBase();
+    params.set('row', row._index); image.src = '/api/image?' + params;
+    image.loading = 'lazy'; image.alt = 'Handwritten sample ' + row.id;
+    image.onerror = () => { el('status').textContent = 'Image failed to load; see server log for details.'; };
+    frame.append(image);
+    if (row.size) {
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('viewBox', `0 0 ${row.size[0]} ${row.size[1]}`);
+      for (const line of [...(row.lines || []), ...(row.deleted_lines || [])]) {
+        for (const polygon of (line.edit_polygons || [])) addPolygons(svg, polygon);
+        addPolygons(svg, line.host_end_polygon, 'host');
+      }
+      frame.append(svg);
+    }
+    frame.onclick = () => { el('zoom').querySelector('img').src = image.src; el('zoom').showModal(); };
+    const right = document.createElement('div'), transcript = document.createElement('div');
+    transcript.className = 'transcript'; transcript.dir = 'rtl'; transcript.textContent = row.text || '';
+    const details = document.createElement('details'), summary = document.createElement('summary'), pre = document.createElement('pre');
+    summary.textContent = 'Sample metadata'; pre.textContent = JSON.stringify(row, null, 2);
+    details.append(summary, pre); right.append(transcript, details);
+    columns.append(frame, right); article.append(columns); return article;
+  }
+  function render() {
+    const start = page * perPage;
+    el('pages').replaceChildren(...selected.slice(start, start + perPage).map(makeCard));
+    el('prev').disabled = page === 0; el('next').disabled = start + perPage >= selected.length;
+    el('status').textContent = selected.length ? `${start + 1}–${Math.min(start + perPage, selected.length)} of ${selected.length.toLocaleString()} in this shard` : 'No matches in this shard';
+  }
+  el('split').onchange = loadShards; el('shard').onchange = loadRows;
+  for (const id of ['layout','artifact','query']) el(id).oninput = filter;
+  el('edits').onchange = e => document.body.classList.toggle('show-edits', e.target.checked);
+  el('prev').onclick = () => { page--; render(); window.scrollTo(0,0); };
+  el('next').onclick = () => { page++; render(); window.scrollTo(0,0); };
+  el('close').onclick = () => el('zoom').close();
+  get('/api/dataset').then(data => {
+    dataset = data; el('manifest').textContent = data.path;
+    el('split').replaceChildren(...Object.keys(data.splits).map(x => option(x, x)));
+    loadShards();
+  }).catch(showError);
+</script>
+</html>
