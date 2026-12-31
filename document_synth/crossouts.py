@@ -4,6 +4,8 @@ import numpy as np
 from PIL import Image, ImageDraw
 from scipy.ndimage import distance_transform_edt, maximum_filter
 
+from document_synth.htr_font import draw_htr_text
+
 
 CROSSOUT_MODES = ("off", "mixed", "word", "phrase", "false_start", "replacement", "full_line")
 CROSSOUT_STYLES = ("auto", "single", "retraced", "wave", "scribble", "wavy_scribble")
@@ -247,7 +249,7 @@ def handwritten_phrase_mask(text, font, to_visual):
     if r <= l or b <= t:
         return None
     glyph = Image.new("L", (r - l + 4, b - t + 4))
-    ImageDraw.Draw(glyph).text((2 - l, 2 - t), visual, font=font, fill=255)
+    draw_htr_text(ImageDraw.Draw(glyph), (2 - l, 2 - t), visual, font)
     ink = glyph.getbbox()
     if ink is None:
         return None

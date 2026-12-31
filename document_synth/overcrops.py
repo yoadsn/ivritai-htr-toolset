@@ -4,6 +4,8 @@ import numpy as np
 from PIL import Image, ImageDraw
 from scipy.ndimage import distance_transform_edt, maximum_filter
 
+from document_synth.htr_font import draw_htr_text
+
 
 DEFAULT_OVERCROP_RATE = 0.05
 OVERCROP_MODES = ("mixed", "top", "bottom", "vertical", "left", "right")
@@ -17,8 +19,8 @@ def word_ink_points(font, text, origin, word_image, stroke, angle, position, ss)
     for index, letter in enumerate(text):
         advance = font.getlength(text[:index + 1]) - font.getlength(letter)
         tile = Image.new("L", word_image.size)
-        ImageDraw.Draw(tile).text(
-            (origin[0] + advance, origin[1]), letter, font=font, fill=255, stroke_width=stroke,
+        draw_htr_text(
+            ImageDraw.Draw(tile), (origin[0] + advance, origin[1]), letter, font, stroke_width=stroke,
         )
         ink = np.asarray(tile) >= 128
         union |= ink

@@ -45,8 +45,10 @@ line uniformly within it. The page reads forward in the same file. The renderer
 wraps the passage to the handwriting width, carrying words that don't fit onto
 the next rendered line. Long sentences can span several rendered lines.
 Blank lines, unsupported tokens, and end of file end the excerpt. The renderer
-keeps whole words, strips niqqud, and uses punctuation and ASCII digits supported
-by the selected font. The transcript records what was rendered. This mode
+keeps whole words, strips niqqud, and uses a handwriting donor for expected
+characters the selected font cannot render. See [Hebrew handwriting font
+coverage](FONT_COVERAGE.md) for the gaps and donor policy. The transcript records
+what was rendered. This mode
 replaces the default training text mix and does not insert synthetic IDs.
 
 The manifest's `source` field uses `external_corpus:1`, `external_corpus:2`,

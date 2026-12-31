@@ -44,6 +44,7 @@ from skimage.morphology import skeletonize
 from document_synth.crossouts import (
     CROSSOUT_MODES, CROSSOUT_STYLES, draw_crossout, draw_replacement, plan_crossout,
 )
+from document_synth.htr_font import draw_htr_text
 from document_synth.overcrops import word_ink_points
 from document_synth.page3d import BG_DEPTH_MODES, PAGE_3D_MODES, render_page_3d
 
@@ -1077,7 +1078,8 @@ def _render_htr_lines_onto_canvas(
             w_img = Image.new("L", (bw + w_pad * 2, bh + w_pad * 2), 0)
             sw_font = 1 if (stroke_scale == "thick" and rng.random() < 0.30) else 0
             try:
-                ImageDraw.Draw(w_img).text(
+                draw_htr_text(
+                    ImageDraw.Draw(w_img),
                     (w_pad - bbox[0], w_pad - bbox[1]),
                     w_vis,
                     font=font,
@@ -1668,6 +1670,10 @@ def _draw_font_foreground(
     raw_htr_lines: list[dict] = []
 
     if htr_spec is not None:
+        from document_synth.htr_lines import default_glyph_donors, htr_font_with_fallback
+
+        donors = htr_spec["glyph_donors"] if "glyph_donors" in htr_spec else default_glyph_donors()
+        font = htr_font_with_fallback(font, htr_spec["font_archive_path"], donors)
         if htr_spec.get("disfluency_rate"):
             from document_synth.disfluencies import DEFAULT_OVERWRITE_FACE_RATE, OVERWRITE_MODES
 

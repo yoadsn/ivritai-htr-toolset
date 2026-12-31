@@ -37,6 +37,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from document_synth.crossouts import CROSSOUT_MODES
+from document_synth.htr_font import HtrFont, glyph_issue
 from document_synth.overcrops import DEFAULT_OVERCROP_RATE, measure_overcrop
 from document_synth.synth import (
     HEBREW_WORDS,
@@ -46,6 +47,7 @@ from document_synth.synth import (
     _hebrew_font_catalog,
     _htr_word_to_visual,
     _is_regular_oh_handwriting_font,
+    _load_pil_font,
     _printed_hebrew_fonts,
     generate_full_page,
 )
@@ -55,6 +57,7 @@ HEBREW_LETTER_SET: frozenset[str] = frozenset(HEBREW_LETTERS)
 FINAL_AND_RARE_LETTERS: frozenset[str] = frozenset("ךםןףץטזצגסעפכ")
 SAFE_PUNCT: str = ".,?!:-\"'()"
 SAFE_PUNCT_SET: frozenset[str] = frozenset(SAFE_PUNCT)
+HTR_FONT_CHARS = HEBREW_LETTERS + "0123456789" + SAFE_PUNCT + "׳״"
 MIXED_TOKEN_RATE = 0.003
 ASCII_DIGITS = frozenset("0123456789")
 CORPUS_TEXT_CHARS = HEBREW_LETTER_SET | ASCII_DIGITS
@@ -133,6 +136,32 @@ def eligible_hebrew_fonts() -> tuple[dict[str, Any], ...]:
     return tuple(selected.values())
 
 
+@lru_cache(maxsize=256)
+def _usable_htr_glyphs(path: str) -> frozenset[str]:
+    data = _hebrew_font_bytes(path)
+    with TTFont(io.BytesIO(data), lazy=True) as tt:
+        cmap = tt.getBestCmap() or {}
+    font = _load_pil_font(data, 48, layout_engine=ImageFont.Layout.BASIC)
+    blacklist = _font_char_blacklist(path)
+    return frozenset(c for c in HTR_FONT_CHARS if not glyph_issue(font, cmap, blacklist, c))
+
+
+@lru_cache(maxsize=8)
+def _glyph_donors(train_paths: tuple[str, ...], heldout_paths: tuple[str, ...]) -> dict[str, str]:
+    donors = {}
+    for path in (*sorted(train_paths), *sorted(heldout_paths)):
+        try:
+            usable = _usable_htr_glyphs(path)
+        except (OSError, ValueError):
+            continue
+        for char in HTR_FONT_CHARS:
+            if char in usable:
+                donors.setdefault(char, path)
+        if len(donors) == len(HTR_FONT_CHARS):
+            break
+    return donors
+
+
 def split_writer_fonts(seed: int = 731, heldout_count: int = 20) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Deterministic writer-disjoint split identical to ``alignheb.encoder.split_fonts()``."""
     fonts = sorted(eligible_hebrew_fonts(), key=lambda f: f["path"])
@@ -140,7 +169,28 @@ def split_writer_fonts(seed: int = 731, heldout_count: int = 20) -> tuple[list[d
         raise ValueError(f"Not enough eligible fonts ({len(fonts)}) for heldout_count={heldout_count}")
     rng = random.Random(seed)
     rng.shuffle(fonts)
-    return fonts[heldout_count:], fonts[:heldout_count]
+    train, heldout = fonts[heldout_count:], fonts[:heldout_count]
+    donors = _glyph_donors(tuple(f["path"] for f in train), tuple(f["path"] for f in heldout))
+    return ([dict(f, glyph_donors=donors) for f in train],
+            [dict(f, glyph_donors=donors) for f in heldout])
+
+
+@lru_cache(maxsize=1)
+def default_glyph_donors() -> dict[str, str]:
+    if len(eligible_hebrew_fonts()) <= 20:
+        return _glyph_donors(tuple(f["path"] for f in eligible_hebrew_fonts()), ())
+    train, _ = split_writer_fonts()
+    return train[0]["glyph_donors"]
+
+
+def htr_font_with_fallback(font, primary_path: str, donors: dict[str, str]):
+    usable = _usable_htr_glyphs(primary_path)
+    missing = {char: path for char, path in donors.items() if char not in usable}
+    faces = {
+        path: _load_pil_font(_hebrew_font_bytes(path), font.size, layout_engine=ImageFont.Layout.BASIC)
+        for path in set(missing.values())
+    }
+    return HtrFont(font, {char: faces[path] for char, path in missing.items()}) if missing else font
 
 
 # ---------------------------------------------------------------------------
@@ -363,7 +413,9 @@ class HebrewTextSampler:
         return self.external_corpora[source].iter_words(rng, font_chars), f"external_corpus:{source + 1}"
 
     def render_text_spec(self, font_entry: dict) -> dict:
-        punct = frozenset(font_entry["supported_punct"])
+        donors = font_entry["glyph_donors"] if "glyph_donors" in font_entry else default_glyph_donors()
+        usable = _usable_htr_glyphs(font_entry["path"]) | donors.keys()
+        punct = SAFE_PUNCT_SET & usable
         if self.external_corpora:
             digits = ASCII_DIGITS.intersection(font_entry.get("mixed_token_chars", ""))
             return {"sample_page_words_fn": partial(
@@ -753,8 +805,14 @@ def _overcrop_candidate_rate(rate: float) -> float:
 
 
 def mixed_token_spec(font_entry: dict, rate: float) -> dict:
-    chars = font_entry.get("mixed_token_chars", "")
-    return {"mixed_token_chars": chars, "mixed_token_rate": rate if any(c in chars for c in "123456789") else 0.0}
+    donors = font_entry["glyph_donors"] if "glyph_donors" in font_entry else default_glyph_donors()
+    usable = _usable_htr_glyphs(font_entry["path"]) | donors.keys()
+    chars = "".join(c for c in "0123456789-׳'" if c in usable)
+    return {
+        "glyph_donors": donors,
+        "mixed_token_chars": chars,
+        "mixed_token_rate": rate if any(c in chars for c in "123456789") else 0.0,
+    }
 
 
 def _check_corpus_progress(corpus_paths: tuple[Path, ...], empty_pages: int) -> None:

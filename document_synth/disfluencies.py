@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import numpy as np
 from PIL import Image, ImageDraw
 
+from document_synth.htr_font import draw_htr_text
+
 
 DISFLUENCY_MODES = (
     "mixed", "squeezed_letter", "overwrite_letter", "overwrite_run",
@@ -59,7 +61,7 @@ def plan_correction(rng, mode, logical_word):
 def _glyph(font, char, stroke):
     box = font.getbbox(char, stroke_width=stroke)
     mask = Image.new("L", (box[2] - box[0], box[3] - box[1]))
-    ImageDraw.Draw(mask).text((-box[0], -box[1]), char, font=font, fill=255, stroke_width=stroke)
+    draw_htr_text(ImageDraw.Draw(mask), (-box[0], -box[1]), char, font, stroke_width=stroke)
     ink_box = mask.getbbox()
     if ink_box is None:
         raise ValueError("Empty correction glyph")
